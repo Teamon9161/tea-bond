@@ -493,24 +493,34 @@ class Futures:
         ].to_pandas()
 
 
+def _date_frame(date) -> pl.DataFrame:
+    """Parse a date string, a sequence of dates, or a pd.Series into a polars Date column."""
+    import pandas as pd
+
+    date = pd.to_datetime(pd.Series([date] if isinstance(date, str) else date))
+    return pl.DataFrame({"date": date}).select(pl.col("date").dt.date())
+
+
 def find_workday(date: str | pd.Series, market: str, offset: int = 0):
     """
     Find the workday based on the given date and market calendar.
 
     Args:
-        date: Input date(s)
+        date: Input date(s): a date string, a sequence of dates, or a pd.Series
         market: Market identifier ("IB" or "SSE")
         offset: Number of workdays to offset (default: 0)
 
     Returns:
-        pd.Series: Adjusted workday values
+        pd.Timestamp for a single date string, otherwise pd.Series of workdays
     """
     from .pl import find_workday as pl_find_workday
 
-    df = pl.DataFrame({"date": date}).select(pl.col("date").dt.date())
-    return df.select(workday=pl_find_workday("date", market, offset))[
-        "workday"
-    ].to_pandas()
+    res = (
+        _date_frame(date)
+        .select(workday=pl_find_workday("date", market, offset))["workday"]
+        .to_pandas()
+    )
+    return res.iloc[0] if isinstance(date, str) else res
 
 
 def is_business_day(date: str | pd.Series, market: str):
@@ -518,15 +528,17 @@ def is_business_day(date: str | pd.Series, market: str):
     Check if the given date is a business day for the specified market.
 
     Args:
-        date: Input date(s)
+        date: Input date(s): a date string, a sequence of dates, or a pd.Series
         market: Market identifier ("IB" or "SSE")
 
     Returns:
-        pd.Series: Boolean values indicating if dates are business days
+        bool for a single date string, otherwise pd.Series of booleans
     """
     from .pl import is_business_day as pl_is_business_day
 
-    df = pl.DataFrame({"date": date}).select(pl.col("date").dt.date())
-    return df.select(is_business=pl_is_business_day("date", market))[
-        "is_business"
-    ].to_pandas()
+    res = (
+        _date_frame(date)
+        .select(is_business=pl_is_business_day("date", market))["is_business"]
+        .to_pandas()
+    )
+    return bool(res.iloc[0]) if isinstance(date, str) else res
