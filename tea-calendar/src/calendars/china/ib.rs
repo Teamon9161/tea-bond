@@ -172,6 +172,12 @@ pub const WORKING_WEEKENDS: &[NaiveDate] = &[
     date!(2026, 5, 9),
     date!(2026, 9, 20),
     date!(2026, 10, 10),
+    // 2027年
+    date!(2027, 1, 31),
+    date!(2027, 2, 14),
+    date!(2027, 5, 8),
+    date!(2027, 9, 26),
+    date!(2027, 10, 9),
 ];
 
 impl Calendar for IB {

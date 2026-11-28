@@ -60,6 +60,7 @@ impl Calendar for SSE {
                     || (y == 2024 && (d == 9 || (12..=16).contains(&d)) && m == 2)
                     || (y == 2025 && (((28..=31).contains(&d) && m == 1) || ((3..=4).contains(&d) && m == 2)))
                     || (y == 2026 && ((16..=20).contains(&d) || (d == 23)) && m == 2)
+                    || (y == 2027 && (5..=12).contains(&d) && m == 2)
 
                     // Ching Ming Festival
                     || (y <= 2008 && d == 4 && m == 4)
@@ -81,6 +82,7 @@ impl Calendar for SSE {
                     || (y == 2024 && (4..=5).contains(&d) && m == 4)
                     || (y == 2025 && d == 4 && m == 4)
                     || (y == 2026 && d == 6 && m == 4)
+                    || (y == 2027 && d == 5 && m == 4)
 
                     // Labor Day
                     || (y <= 2007 && (1..=7).contains(&d) && m == 5)
@@ -103,6 +105,7 @@ impl Calendar for SSE {
                     || (y == 2024 && (1..=3).contains(&d) && m == 5)
                     || (y == 2025 && ((d == 1 || d == 2 || d == 5) && m == 5))
                     || (y == 2026 && (d == 1 || d == 4 || d == 5) && m == 5)
+                    || (y == 2027 && (3..=5).contains(&d) && m == 5)
 
                     // Tuen Ng Festival
                     || (y <= 2008 && d == 9 && m == 6)
@@ -124,6 +127,7 @@ impl Calendar for SSE {
                     || (y == 2024 && d == 10 && m == 6)
                     || (y == 2025 && d == 2 && m == 6)
                     || (y == 2026 && d == 19 && m == 6)
+                    || (y == 2027 && d == 9 && m == 6)
 
                     // Mid-Autumn Festival
                     || (y <= 2008 && d == 15 && m == 9)
@@ -141,6 +145,7 @@ impl Calendar for SSE {
                     || (y == 2023 && d == 29 && m == 9)
                     || (y == 2024 && (16..=17).contains(&d) && m == 9)
                     || (y == 2026 && d == 25 && m == 9)
+                    || (y == 2027 && d == 15 && m == 9)
 
                     // National Day
                     || (y <= 2007 && (1..=7).contains(&d) && m == 10)
@@ -164,6 +169,7 @@ impl Calendar for SSE {
                     || (y == 2024 && ((1..=4).contains(&d) || d == 7) && m == 10)
                     || (y == 2025 && ((1..=3).contains(&d) || (6..=8).contains(&d)) && m == 10)
                     || (y == 2026 && ((1..=2).contains(&d) || (5..=7).contains(&d)) && m == 10)
+                    || (y == 2027 && (1..=7).contains(&d) && m == 10)
 
                     // 70th anniversary of the victory of anti-Japanese war
                     || (y == 2015 && (3..=4).contains(&d) && m == 9)
