@@ -3,6 +3,7 @@
 data/
 bonds_info/
 *.pyd
+*.pdb
 .idea/
 # **/Cargo.lock
 **/target/
