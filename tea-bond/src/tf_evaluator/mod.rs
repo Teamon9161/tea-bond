@@ -184,6 +184,77 @@ mod tests {
         assert_approx_eq(evaluator.future_ytm, 0.024131859300099628);
     }
 
+    /// 覆盖 0/1/2 次期间付息的几种场景
+    fn future_ytm_scenarios() -> Vec<TfEvaluator> {
+        let base = get_evaluator_without_cp_before_deliver_date();
+        let bond = base.bond.bond.clone();
+        vec![
+            get_evaluator(),
+            base.clone(),
+            base.clone().update_with_new_info(
+                NaiveDate::from_ymd_opt(2024, 2, 20).unwrap(),
+                ("T2406", 103.58),
+                (bond.clone(), 0.0267),
+                0.019,
+                None,
+            ),
+            base.update_with_new_info(
+                NaiveDate::from_ymd_opt(2024, 4, 23).unwrap(),
+                ("T2412", 104.745),
+                (bond, 0.0226),
+                0.019,
+                None,
+            ),
+        ]
+    }
+
+    fn with_bond_ytm(e: &TfEvaluator, ytm: f64) -> TfEvaluator {
+        TfEvaluator::new(
+            e.date,
+            e.future.clone(),
+            BondYtm::new(e.bond.bond.clone(), ytm),
+            e.capital_rate,
+        )
+    }
+
+    #[test]
+    fn test_spot_future_ytm_independent_of_bond_ytm() {
+        for e in future_ytm_scenarios() {
+            let base_ytm = e.bond.ytm();
+            let expect = with_bond_ytm(&e, base_ytm)
+                .with_future_ytm(false)
+                .unwrap()
+                .future_ytm
+                .unwrap();
+            for shift in [-0.01, -0.001, 0.001, 0.01] {
+                let got = with_bond_ytm(&e, base_ytm + shift)
+                    .with_future_ytm(false)
+                    .unwrap()
+                    .future_ytm;
+                assert_approx_eq(got, expect);
+            }
+        }
+    }
+
+    /// 净基差为 0 时，即期等价收益率应等于现券 ytm
+    #[test]
+    fn test_spot_future_ytm_equals_bond_ytm_at_zero_net_basis() {
+        for e in future_ytm_scenarios() {
+            let fy = e
+                .clone()
+                .with_future_ytm(false)
+                .unwrap()
+                .future_ytm
+                .unwrap();
+            let nb = with_bond_ytm(&e, fy)
+                .with_net_basis_spread()
+                .unwrap()
+                .net_basis_spread
+                .unwrap();
+            assert!(nb.abs() < 1e-8, "net basis {nb} != 0");
+        }
+    }
+
     #[test]
     fn test_cf_with_cffex() {
         let bond_vec = vec![

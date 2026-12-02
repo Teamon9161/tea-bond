@@ -454,23 +454,35 @@ impl TfEvaluator {
     /// 计算期货隐含收益率
     ///
     /// `use_deliver_date`: 是否使用交割日进行计算
-    /// - `true`（默认）：使用 `deliver_date` 计算
-    /// - `false`：使用 `self.date` 计算，`tmp_dirty_price` 会加上 carry
+    /// - `true`（默认）：远期收益率。以交割日全价 `F·CF + AI(交割日)` 在交割日反推 ytm
+    /// - `false`：即期等价收益率。按无套利关系把交割日现金流折回交易日：
+    ///
+    ///   `P·(1 + r·T) = F·CF + 交割应计利息 + 期间付息 + r·加权平均期间付息`
+    ///
+    ///   解得 `P = (...) / (1 + r·T)`，再以 `P` 在交易日反推 ytm。
+    ///   结果只依赖期货价格与资金利率，不依赖现券自身的 ytm。
     pub fn with_future_ytm(self, use_deliver_date: bool) -> Result<Self> {
         if self.future_ytm.is_none() {
             let mut out = self.with_cf()?.with_deliver_date()?;
-            let calc_date = if use_deliver_date {
-                out.deliver_date.unwrap()
+            let (calc_date, tmp_dirty_price) = if use_deliver_date {
+                let deliver_date = out.deliver_date.unwrap();
+                let accrued_interest = out.bond.calc_accrued_interest(deliver_date, None)?;
+                (
+                    deliver_date,
+                    out.future.price * out.cf.unwrap() + accrued_interest,
+                )
             } else {
-                out.date
+                out = out
+                    .with_future_dirty_price()?
+                    .with_remain_days_to_deliver()?
+                    .with_remain_cp_to_deliver()?;
+                let r = out.capital_rate;
+                let t = out.remain_days_to_deliver.unwrap() as f64 / 365.;
+                let deliver_value = out.future_dirty_price.unwrap()
+                    + out.remain_cp_to_deliver.unwrap()
+                    + r * out.remain_cp_to_deliver_wm.unwrap();
+                (out.date, deliver_value / (1. + r * t))
             };
-            let accrued_interest = out.bond.calc_accrued_interest(calc_date, None)?;
-            let mut tmp_dirty_price = out.future.price * out.cf.unwrap() + accrued_interest;
-
-            if !use_deliver_date {
-                out = out.with_carry()?;
-                tmp_dirty_price += out.carry.unwrap();
-            }
 
             out.future_ytm =
                 Some(
