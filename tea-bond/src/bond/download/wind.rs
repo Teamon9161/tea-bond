@@ -6,10 +6,11 @@
 use crate::SmallStr;
 use crate::bond::{Bond, BondDayCount, CouponType, InterestType, Market};
 use anyhow::{Result, anyhow, bail};
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, channel};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use wind_rs::{Data, Wind};
 
 const WIND_FIELDS: &str = "sec_name,carrydate,maturitydate,interesttype,couponrate,\
@@ -18,7 +19,18 @@ const WIND_FIELDS: &str = "sec_name,carrydate,maturitydate,interesttype,couponra
 /// 单次 wss 请求的代码数上限
 const WSS_CHUNK: usize = 1000;
 
-type Job = Box<dyn FnOnce(&mut Option<Wind>) + Send>;
+/// Wind 查不到的债券，在这段时间内直接返回上次的错误，不再重复请求
+const BOND_FAILURE_TTL: Duration = Duration::from_secs(600);
+
+/// 会话线程上的状态
+#[derive(Default)]
+struct WorkerState {
+    session: Option<Wind>,
+    /// 最近一次连接失败的时间和原因，冷却期内不再尝试连接
+    connect_failure: Option<(Instant, String)>,
+}
+
+type Job = Box<dyn FnOnce(&mut WorkerState) + Send>;
 
 /// Wind 的底层库是进程级单例，Windows 的 COM 组件还要求在创建它的线程上调用，
 /// 所以会话固定住在一个专属线程里，所有请求排队送过去。
@@ -29,14 +41,105 @@ fn worker() -> &'static Sender<Job> {
         std::thread::Builder::new()
             .name("tea-bond-wind".into())
             .spawn(move || {
-                let mut session: Option<Wind> = None;
-                while let Ok(job) = rx.recv() {
-                    job(&mut session);
+                let mut state = WorkerState::default();
+                loop {
+                    #[cfg(target_os = "windows")]
+                    let job = if state.session.is_some() {
+                        // Wind 的 COM 组件是带窗口的 ActiveX 控件，所在的单线程套间必须
+                        // 持续泵消息：否则它的窗口不响应，其他程序向所有顶层窗口
+                        // 群发 SendMessage（如资源管理器双击打开文件时的 DDE 广播）
+                        // 会被一直挂住，表现为整机卡死。
+                        use std::sync::mpsc::RecvTimeoutError;
+                        match rx.recv_timeout(Duration::from_millis(20)) {
+                            Ok(job) => job,
+                            Err(RecvTimeoutError::Timeout) => {
+                                pump_messages();
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        }
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let Ok(job) = rx.recv() else { break };
+                    job(&mut state);
                 }
             })
             .expect("Failed to spawn wind worker thread");
         tx
     })
+}
+
+/// 处理本线程消息队列里积压的窗口消息
+#[cfg(target_os = "windows")]
+fn pump_messages() {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: [i32; 2],
+        private: u32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PeekMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32, remove: u32)
+        -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+    }
+    const PM_REMOVE: u32 = 1;
+
+    unsafe {
+        let mut msg = std::mem::zeroed::<Msg>();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// 连接失败后的冷却时间，默认 60 秒
+///
+/// Excel 等宿主会对每个单元格各发一次请求；终端未启动或未登录时，如果每次都重新
+/// 等满连接超时，几百个单元格就要排队等几个小时。冷却期内直接返回上次的错误。
+fn retry_cooldown() -> Duration {
+    let secs = std::env::var("WIND_RETRY_COOLDOWN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    Duration::from_secs(secs)
+}
+
+/// Wind 查不到的债券代码及其失败时间、原因
+fn failed_bonds() -> &'static Mutex<HashMap<String, (Instant, String)>> {
+    static FAILED: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    FAILED.get_or_init(Default::default)
+}
+
+/// 该代码最近是否已在 Wind 查询失败过，是则返回当时的错误
+fn recent_bond_failure(code: &str) -> Option<anyhow::Error> {
+    let failed = failed_bonds().lock().unwrap_or_else(|p| p.into_inner());
+    failed
+        .get(code)
+        .filter(|(at, _)| at.elapsed() < BOND_FAILURE_TTL)
+        .map(|(_, msg)| anyhow!("{msg}"))
+}
+
+fn remember_bond_failure(code: &str, err: &anyhow::Error) {
+    failed_bonds()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(code.to_string(), (Instant::now(), format!("{err:#}")));
 }
 
 /// 连接超时，默认 20 秒（WindPy 默认 120 秒，对下载来说太久）
@@ -56,16 +159,35 @@ where
 {
     let (tx, rx) = channel();
     worker()
-        .send(Box::new(move |session: &mut Option<Wind>| {
+        .send(Box::new(move |state: &mut WorkerState| {
             let res = (|| -> Result<T> {
-                if session.is_none() {
-                    *session = Some(Wind::builder().timeout(connect_timeout()).connect()?);
+                if state.session.is_none() {
+                    if let Some((at, msg)) = &state.connect_failure {
+                        let cooldown = retry_cooldown();
+                        if at.elapsed() < cooldown {
+                            bail!(
+                                "{msg} (Wind connect failed {}s ago, retry after {}s cooldown)",
+                                at.elapsed().as_secs(),
+                                cooldown.as_secs()
+                            );
+                        }
+                    }
+                    match Wind::builder().timeout(connect_timeout()).connect() {
+                        Ok(wind) => {
+                            state.session = Some(wind);
+                            state.connect_failure = None;
+                        }
+                        Err(e) => {
+                            state.connect_failure = Some((Instant::now(), e.to_string()));
+                            return Err(e.into());
+                        }
+                    }
                 }
-                f(session.as_ref().unwrap())
+                f(state.session.as_ref().unwrap())
             })();
             // 终端退出或断线时丢弃会话，下次请求重连
-            if res.is_err() && session.as_ref().is_some_and(|w| !w.is_connected()) {
-                *session = None;
+            if res.is_err() && state.session.as_ref().is_some_and(|w| !w.is_connected()) {
+                state.session = None;
             }
             let _ = tx.send(res);
         }))
@@ -197,14 +319,25 @@ impl Bond {
             "tradeDate={}",
             chrono::Local::now().date_naive().format("%Y%m%d")
         );
-        let mut bonds = Vec::with_capacity(codes.len());
-        for chunk in codes.chunks(WSS_CHUNK) {
-            let codes: Vec<String> = chunk.iter().map(|c| c.to_string()).collect();
-            let query = codes.clone();
+        // 最近查不到的代码直接复用上次的错误，只请求其余的
+        let mut bonds: Vec<Option<Result<Bond>>> = codes
+            .iter()
+            .map(|code| recent_bond_failure(code).map(Err))
+            .collect();
+        let pending: Vec<usize> = (0..codes.len()).filter(|&i| bonds[i].is_none()).collect();
+        for chunk in pending.chunks(WSS_CHUNK) {
+            let query: Vec<String> = chunk.iter().map(|&i| codes[i].to_string()).collect();
+            let request = query.clone();
             let options = options.clone();
-            let data = with_wind(move |wind| Ok(wind.wss(query, WIND_FIELDS, options)?))?;
-            bonds.extend(codes.iter().map(|code| parse_bond(&data, code)));
+            let data = with_wind(move |wind| Ok(wind.wss(request, WIND_FIELDS, options)?))?;
+            for (&i, code) in chunk.iter().zip(&query) {
+                let bond = parse_bond(&data, code);
+                if let Err(e) = &bond {
+                    remember_bond_failure(code, e);
+                }
+                bonds[i] = Some(bond);
+            }
         }
-        Ok(bonds)
+        Ok(bonds.into_iter().map(Option::unwrap).collect())
     }
 }
