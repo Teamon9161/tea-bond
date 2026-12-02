@@ -140,7 +140,7 @@ tf_evaluator_irr.argtypes = [ctypes.c_void_p]
 tf_evaluator_irr.restype = ctypes.c_double
 
 tf_evaluator_future_ytm = lib.tf_evaluator_future_ytm
-tf_evaluator_future_ytm.argtypes = [ctypes.c_void_p]
+tf_evaluator_future_ytm.argtypes = [ctypes.c_void_p, ctypes.c_bool]
 tf_evaluator_future_ytm.restype = ctypes.c_double
 
 tf_evaluator_remain_days_to_deliver = lib.tf_evaluator_remain_days_to_deliver

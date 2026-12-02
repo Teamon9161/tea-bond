@@ -379,7 +379,8 @@ def tf_evaluator_method_irr(evaluator):
 @overload_attribute(TfEvaluatorType, "future_ytm")
 def tf_evaluator_method_future_ytm(evaluator):
     def impl(evaluator):
-        return tf_evaluator_future_ytm(evaluator.ptr)
+        # use_deliver_date=True, 与 Rust / Python 侧默认值一致
+        return tf_evaluator_future_ytm(evaluator.ptr, True)
 
     return impl
 
