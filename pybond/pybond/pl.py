@@ -303,6 +303,21 @@ class TfEvaluators:
         return self._call_plugin("bonds_wal")
 
     @property
+    def remain_principal(self):
+        """
+        Remaining principal per 100 original face (剩余本金).
+
+        par_value for bullet bonds; amortizing bonds subtract repayments made
+        on or before the date.
+        """
+        return self._call_plugin("bonds_remain_principal")
+
+    @property
+    def is_amortizing(self):
+        """Whether the bond has a principal repayment schedule (是否分期还本)."""
+        return self._call_plugin("bonds_is_amortizing")
+
+    @property
     def carry_date(self):
         return self._call_plugin("bonds_carry_date")
 
@@ -391,6 +406,24 @@ class Bonds:
         principal-weighted average time to each remaining repayment.
         """
         return self._evaluator(date=date).wal
+
+    def remain_principal(self, date: IntoExpr = "date"):
+        """
+        Remaining principal per 100 original face (剩余本金).
+
+        par_value for bullet bonds; amortizing bonds subtract repayments made
+        on or before the date.
+        """
+        return self._evaluator(date=date).remain_principal
+
+    def is_amortizing(self):
+        """
+        Whether each bond has a principal repayment schedule (是否分期还本/提前偿还).
+
+        Unknown schedules in the local cache are resolved first (batched Wind
+        query, persisted), same as every other Bonds expression.
+        """
+        return self._evaluator().is_amortizing
 
     def carry_date(self):
         return self._evaluator().carry_date

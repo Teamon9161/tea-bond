@@ -108,7 +108,7 @@ bond.cash_flows(d)             # [(支付日, 利息, 本金), ...]
   一次还本付息券在到期日支付整个存续期利息；子弹券 `wal(d)` 直接返回 `remain_year(d)`。
 - 分期还本 PnL 沿用兑付日次日入账的约定，资金成本从入账日起减少本金占用；
   跳过还本日的稀疏记录也按这一口径结转。同一计息期的现金流会缓存复用。
-- 批量路径自动生效：`pybond.pl.Bonds` / `pybond.pd.Bonds` 的 `clean_price`、`duration` 等不用改，另有 `Bonds.wal(date)`。
+- 批量路径自动生效：`pybond.pl.Bonds` / `pybond.pd.Bonds` 的 `clean_price`、`duration` 等不用改，另有 `Bonds.wal(date)`、`Bonds.remain_principal(date)`、`Bonds.is_amortizing()`。
 - 批量导入：`pybond.update_info(df)` 支持可选列 `amortization`（json 字符串或 `List[Struct{date, principal}]`）；
   `Bond.from_json` 也认 `amortization` 字段（结果只含传入的字段，不读也不写缓存，需要时调 `save`）。直接手改 `bonds_info/*.json` 后要调
   `pybond.pybond.reload_bond_json(code)`，否则本地缓存里的旧数据优先。

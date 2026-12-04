@@ -178,6 +178,10 @@ class DownloadTests(unittest.TestCase):
         result = df.select(wal=Bonds().wal("date"))
         self.assertEqual(result.height, 3)
         self.assertLess(result["wal"][1], result["wal"][0])
+        flags = df.select(f=Bonds().is_amortizing())["f"].to_list()
+        self.assertEqual(flags, [False, True, False])
+        principal = df.select(p=Bonds().remain_principal(date(2029, 7, 1)))["p"]
+        self.assertEqual(principal.to_list(), [100., 50., 100.])
         self.assertEqual([c[0] for c in _WIND.calls], ["wss", "wset"])
         self.assertEqual(len(_WIND.calls[0][1]), 2)
         # Already cached: the second computation must not query either API.

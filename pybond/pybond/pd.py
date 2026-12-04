@@ -426,6 +426,20 @@ class Bonds:
         df = pl.DataFrame({"bond": self.bond, "date": date})
         return df.select(wal=PlBonds("bond").wal("date"))["wal"].to_pandas()
 
+    def remain_principal(self, date: str | pd.Series):
+        """剩余本金(每 100 元原始面值), 子弹券等于 par_value"""
+        df = pl.DataFrame({"bond": self.bond, "date": date})
+        return df.select(
+            remain_principal=PlBonds("bond").remain_principal("date")
+        )["remain_principal"].to_pandas()
+
+    def is_amortizing(self):
+        """是否分期还本(有还本计划)"""
+        df = pl.DataFrame({"bond": self.bond})
+        return df.select(is_amortizing=PlBonds("bond").is_amortizing())[
+            "is_amortizing"
+        ].to_pandas()
+
     def carry_date(self):
         df = pl.DataFrame({"bond": self.bond})
         return df.select(carry_date=PlBonds("bond").carry_date())[

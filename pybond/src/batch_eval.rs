@@ -559,6 +559,36 @@ fn bonds_wal(inputs: &[Series], kwargs: EvaluatorBatchParams) -> PolarsResult<Se
     Ok(result.into_series())
 }
 
+#[polars_expr(output_type=Float64)]
+fn bonds_remain_principal(inputs: &[Series], kwargs: EvaluatorBatchParams) -> PolarsResult<Series> {
+    let result: Float64Chunked = batch_eval(
+        inputs,
+        kwargs,
+        Ok,
+        |e: &TfEvaluator| e.bond.remain_principal(e.date).ok(),
+        false,
+        true,
+    )?
+    .into_iter()
+    .collect_trusted();
+    Ok(result.into_series())
+}
+
+#[polars_expr(output_type=Boolean)]
+fn bonds_is_amortizing(inputs: &[Series], kwargs: EvaluatorBatchParams) -> PolarsResult<Series> {
+    let result: BooleanChunked = batch_eval(
+        inputs,
+        kwargs,
+        Ok,
+        |e: &TfEvaluator| Some(e.bond.is_amortizing()),
+        false,
+        true,
+    )?
+    .into_iter()
+    .collect_trusted();
+    Ok(result.into_series())
+}
+
 #[polars_expr(output_type=Date)]
 fn bonds_carry_date(inputs: &[Series], kwargs: EvaluatorBatchParams) -> PolarsResult<Series> {
     let result = DateChunked::from_naive_date_options(
