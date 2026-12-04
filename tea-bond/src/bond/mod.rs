@@ -22,6 +22,10 @@ use cash_flow::{PricingSchedule, year_frac};
 use chrono::{Datelike, Months, NaiveDate};
 use impl_traits::{deserialize_date, serialize_date};
 use serde::{Deserialize, Serialize};
+use tea_calendar::{Calendar, china::SSE};
+
+#[cfg(test)]
+mod last_period_tests;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Bond {
@@ -387,11 +391,31 @@ impl Bond {
         }
     }
 
+    /// 末期单利的实际剩余年数。中国债券兑付日暂统一按 SSE 日历顺延，使用 Actual/365。
+    /// 提前还清的券以最后一笔现金流日期为准，而不是合同到期日。
+    /// 名义支付日当天及之后保留历史定价边界（特别是 Bullet.n = 0）。
+    fn last_payment_years(&self, date: NaiveDate, sch: &PricingSchedule) -> Option<f64> {
+        if sch.flows.len() != 1 {
+            return None;
+        }
+        let nominal = match &sch.flows {
+            cash_flow::PricingFlows::Bullet { .. } => self.maturity_date,
+            cash_flow::PricingFlows::Amortizing(flows) => flows[0].date,
+        };
+        if date >= nominal {
+            return None;
+        }
+        Some(ACTUAL.count_days(date, SSE.find_workday(nominal, 0)) as f64 / 365.)
+    }
+
     /// 由未来现金流计算全价
     ///
     /// 银行间惯例: 只剩最后一期现金流时按单利折现, 否则按付息周期复利。
     /// 分期还本券"是否只剩最后一期"看的是剩余现金流的期数。
     fn dirty_price_from_flows(&self, ytm: f64, date: NaiveDate, sch: &PricingSchedule) -> Result<f64> {
+        if let Some(t) = self.last_payment_years(date, sch) {
+            return Ok(sch.flows.first_amount() / (1. + ytm * t));
+        }
         let inst_freq = self.inst_freq as f64;
         let remain_days = ACTUAL.count_days(date, sch.next_cp_date) as f64;
         // TODO: take day_count into account
@@ -459,6 +483,9 @@ impl Bond {
         }
         let inst_freq = self.inst_freq as f64;
         let sch = self.pricing_schedule(date, cp_dates, remain_cp_num)?;
+        if let Some(t) = self.last_payment_years(date, &sch) {
+            return Ok((sch.flows.first_amount() - dirty_price) / dirty_price / t);
+        }
         let remain_days = ACTUAL.count_days(date, sch.next_cp_date) as f64;
 
         if sch.flows.len() > 1 {
@@ -476,6 +503,23 @@ impl Bond {
         }
     }
 
+    fn duration_from_flows(
+        &self,
+        ytm: f64,
+        date: NaiveDate,
+        sch: &PricingSchedule,
+        modified: bool,
+    ) -> f64 {
+        if let Some(t) = self.last_payment_years(date, sch) {
+            return if modified { t / (1. + ytm * t) } else { t };
+        }
+        let inst_freq = self.inst_freq as f64;
+        let remain_days = ACTUAL.count_days(date, sch.next_cp_date) as f64;
+        let ty = ACTUAL.count_days(sch.pre_cp_date, sch.next_cp_date) as f64;
+        let duration = sch.flows.macaulay_duration(ytm, inst_freq, remain_days, ty);
+        if modified { duration / (1. + ytm / inst_freq) } else { duration }
+    }
+
     /// 麦考利久期
     pub fn calc_macaulay_duration(
         &self,
@@ -489,12 +533,8 @@ impl Bond {
             return Ok(self.remain_year(date));
         }
         let ytm = self.check_ytm(ytm);
-        let inst_freq = self.inst_freq as f64;
         let sch = self.pricing_schedule(date, cp_dates, remain_cp_num)?;
-        let remain_days = ACTUAL.count_days(date, sch.next_cp_date) as f64;
-        let ty = ACTUAL.count_days(sch.pre_cp_date, sch.next_cp_date) as f64;
-        let duration = sch.flows.macaulay_duration(ytm, inst_freq, remain_days, ty);
-        Ok(duration)
+        Ok(self.duration_from_flows(ytm, date, &sch, false))
     }
 
     #[inline]
@@ -510,8 +550,8 @@ impl Bond {
             return Ok(self.remain_year(date));
         }
         let ytm = self.check_ytm(ytm);
-        let duration = self.calc_macaulay_duration(ytm, date, cp_dates, remain_cp_num)?;
-        Ok(duration / (1. + ytm / self.inst_freq as f64))
+        let sch = self.pricing_schedule(date, cp_dates, remain_cp_num)?;
+        Ok(self.duration_from_flows(ytm, date, &sch, true))
     }
 }
 

@@ -25,10 +25,13 @@ Bond domain model, yield calculations, cached raw-pointer storage, metadata down
 - Raw pointer ownership helpers in `cached_bond.rs` are used across FFI boundaries, so preserve allocation and free semantics when editing them.
 - The Wind terminal must already be logged in on the machine before the first `wind_download` call (`wind_rs`'s documented precondition). On one Windows machine, calling before login (Wind then shows its own QR-login popup) once crashed the whole process with `STATUS_STACK_BUFFER_OVERRUN` instead of returning an `Err`; this looked like instability inside Wind's native client during unauthenticated first-connect, not a bug in `wind.rs`/`wind_rs` — but login is a one-shot per-machine/session state, so it's hard to reproduce deliberately. If a download crashes the process outright, check whether the Wind terminal needs a fresh login (scan the QR code) before digging further.
 
+- Last-period exception to historical bullet bit compatibility (user-approved 2026-12-04): exactly one remaining priced flow before its nominal payment date uses `last_payment_years`: SSE following payment date for all Chinese markets, Actual/365 even when the coupon year has 366 days. Price = CF/(1+y*t), inverse yield uses the same t, Macaulay duration = t, modified duration = t/(1+y*t). Amortizing bonds use the final remaining flow's date, which may precede contractual maturity. `duration_from_flows` builds no second schedule and performs one payment-date lookup. Multi-period arithmetic, zero-coupon early-return formulas, public nominal cash-flow boundaries and the legacy Bullet.n=0 pricing convention remain unchanged. Do not change IB's trading calendar to impose this payment convention. CNBD's 2027 Spring Festival dates still disagree with the current calendars for six reconciled bonds; do not hardcode those individual exceptions.
+
 <!-- zr:files -->
 - `bond_ytm.rs` — pub BondYtm, new, try_new, with_ytm, ytm (~270 tok)
 - `cached_bond.rs` — pub CachedBond, new, into_raw, as_mut_ptr, from_raw (~931 tok)
 - `cash_flow.rs` — pub Amortization, CashFlow, AMORTIZATION_TOTAL; Bond::cash_flows, wal, remain_principal, validate_amortization (~6000 tok)
+- `last_period_tests.rs` — CNBD bullet/amortizing/leap-year fixtures; SSE payment dates, finite-difference duration, early full repayment and legacy pricing boundaries
 - `resolve.rs` — Bond::amortization_known, surely_bullet; resolve_one, resolve_cached_amortization (~1500 tok)
 - `download/`
   - `china_money.rs` — impl Bond (~1517 tok)

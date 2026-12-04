@@ -6,7 +6,7 @@
 //! - 定价输出（全价、净价、应计利息、现金流金额）都按“每 100 元原始面值”计，与中债估值一致：
 //!   已还过本金的券，全价约等于剩余本金而不是 100。
 //! - 有还本计划时，剩余本金完全由计划推出，`par_value`（Wind `latestpar`，下载当天的剩余面值）不参与定价；
-//!   没有还本计划时，按子弹券处理，本金 = `par_value`，与引入还本计划前的行为逐位一致。
+//!   没有还本计划时，按子弹券处理，本金 = `par_value`；多期保留原有运算，末期单利按 SSE 兑付日折现。
 
 use super::Bond;
 use super::enums::CouponType;
@@ -67,7 +67,7 @@ pub(crate) struct CashFlowSchedule {
 
 /// 定价用的未来现金流
 ///
-/// 子弹券走 `Bullet`：只记期数和金额，不生成日期、不分配内存，公式与引入还本计划前逐位一致；
+/// 子弹券走 `Bullet`：只记期数和金额，不生成日期、不分配内存，多期公式与引入还本计划前逐位一致；
 /// 分期还本券才生成逐期现金流。
 #[derive(Debug, Clone)]
 pub(crate) enum PricingFlows {
@@ -495,8 +495,10 @@ mod tests {
         let w = ACTUAL.count_days(date, next) as f64 / ACTUAL.count_days(pre, next) as f64;
         let f = bond.inst_freq as f64;
         if flows.len() == 1 {
-            let ty = bond.get_last_cp_year_days().unwrap() as f64;
-            flows[0].amount() / (1. + ytm * ACTUAL.count_days(date, next) as f64 / ty)
+            use tea_calendar::{Calendar, china::SSE};
+            let payment = SSE.find_workday(flows[0].date, 0);
+            let t = ACTUAL.count_days(date, payment) as f64 / 365.;
+            flows[0].amount() / (1. + ytm * t)
         } else {
             flows
                 .iter()
@@ -675,7 +677,8 @@ mod tests {
         assert!((flows[0].amount() - 20.6).abs() < 1e-12);
         let ytm = 0.02;
         let dirty = bond.calc_dirty_price_with_ytm(ytm, date, None, None).unwrap();
-        let days = (d(2030, 6, 15) - date).num_days() as f64;
+        // 2030-06-15 is Saturday: the last payment discounts to Monday.
+        let days = (d(2030, 6, 17) - date).num_days() as f64;
         assert!((dirty - 20.6 / (1. + ytm * days / 365.)).abs() < 1e-12);
         assert!((bond.calc_ytm_with_price(dirty, date, None, None).unwrap() - ytm).abs() < 1e-12);
     }
