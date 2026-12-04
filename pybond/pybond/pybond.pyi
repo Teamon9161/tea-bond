@@ -1,5 +1,6 @@
 from datetime import date
 from pathlib import Path
+from typing import overload
 
 class Bond:
     """A class representing a bond instrument."""
@@ -15,6 +16,13 @@ class Bond:
         Raises:
             ValueError: If bond data cannot be read or parsed
         """
+
+    @staticmethod
+    @overload
+    def download(code: str | int, path: str | Path | None = None, source: str | None = None, save: bool = True) -> Bond: ...
+    @staticmethod
+    @overload
+    def download(code: list[str | int], path: str | Path | None = None, source: str | None = None, save: bool = True) -> list[Bond]: ...
 
     def copy(self) -> Bond: ...
     @property

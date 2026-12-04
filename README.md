@@ -104,6 +104,10 @@ bond.cash_flows(d)             # [(支付日, 利息, 本金), ...]
   （剩余本金 40 的券全价约 41，不是约 100）。
 - 每期利息 = 票面利率 × 该期期初剩余本金 / 年付息次数；应计利息也按当期期初剩余本金计算。
 - 有还本计划时剩余本金由计划推出，`par_value`（Wind `latestpar`）不参与定价。
+- `cash_flows(d)` 仅返回名义支付日晚于 `d` 的现金流，到期或已全部还清时返回 `[]`。
+  一次还本付息券在到期日支付整个存续期利息；子弹券 `wal(d)` 直接返回 `remain_year(d)`。
+- 分期还本 PnL 沿用兑付日次日入账的约定，资金成本从入账日起减少本金占用；
+  跳过还本日的稀疏记录也按这一口径结转。同一计息期的现金流会缓存复用。
 - 批量路径自动生效：`pybond.pl.Bonds` / `pybond.pd.Bonds` 的 `clean_price`、`duration` 等不用改，另有 `Bonds.wal(date)`。
 - 批量导入：`pybond.update_info(df)` 支持可选列 `amortization`（json 字符串或 `List[Struct{date, principal}]`）；
   `Bond.from_json` 也认 `amortization` 字段。直接手改 `bonds_info/*.json` 后要调
@@ -114,6 +118,28 @@ bond.cash_flows(d)             # [(支付日, 利息, 本金), ...]
   有提前还本条款的再从 `wset cashflow` 取还本计划，结果写入本地缓存，以后不再查。
   批量接口一次批量查询；Wind 不可用时按子弹券计算，整个进程只警告一次。
   旧版缓存迁移来的、Wind SQL 导入的券都会这样自动补全，不需要重新下载。
+
+#### 债券信息下载与批量预热
+
+```python
+from pybond import Bond
+
+bond = Bond.download("240012.IB")                  # 强制刷新，返回债券对象
+bonds = Bond.download(["240012.IB", "2671117.IB"])
+bonds = Bond.download(["240012.IB", "2671117.IB"], source="wind", save=False)
+```
+
+- `Bond.download(code)` 返回单个对象，`Bond.download([code, ...])` 返回列表（单元素列表也返回列表，空列表返回 `[]`）。
+- 默认先走 Rust Wind，连接 / 请求失败时，Python 环境会自动尝试 WindPy；macOS 直接走 WindPy。
+  两条路径共用 Rust 字段映射与还本计划校验，统一 `cp_rate`、`latestpar`、发行价、计息基准与零息券口径。
+- 新券的基础信息与 `prepaymethod` 合并在一次 `wss` 中；具体分期还本日期 / 金额取自 `wset("cashflow")`，
+  只对带提前还本条款的券额外查询。缓存中已有基础信息、但计划未知的券只补条款 / 计划，不重下基础信息。
+- 批量下载去重后每 1000 只发一次 `wss`；传列表时 `download` 按输入顺序返回，重复代码也保留在返回值中。
+  还本计划仍逐券查询。JSON 与内存缓存同步更新，整批只刷新一次磁盘映射。
+- `source="wind"` 指定 WindPy；若所有自动下载（含 Polars 批量计算）都只能走 WindPy，
+  在计算前设置 `os.environ["PYBOND_WIND_SOURCE"] = "wind"`，可跳过 Rust 连接尝试。
+- `save=False` 返回对象并刷新进程内缓存，不写 JSON / 映射文件。还本计划下载失败保持 `None` 并警告，
+  不会把失败固化为“已确认子弹券”。
 
 #### 期现套利分析
 

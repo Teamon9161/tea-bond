@@ -3,21 +3,14 @@
 //! 相比爬取公开网页，Wind 的字段更全，且银行间和交易所走同一套接口，
 //! 发行价（`issue_issueprice`）也只有这条路径能拿到。
 
-use crate::SmallStr;
-use crate::bond::{Amortization, Bond, BondDayCount, CouponType, InterestType, Market};
+use crate::bond::{Amortization, Bond};
+use super::super::wind_info::{WIND_FIELDS, WSS_CHUNK};
 use anyhow::{Result, anyhow, bail, ensure};
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wind_rs::{Data, Wind};
-
-const WIND_FIELDS: &str = "sec_name,carrydate,maturitydate,interesttype,couponrate,\
-     actualbenchmark,coupon,interestfrequency,latestpar,issue_issueprice,prepaymethod";
-
-/// 单次 wss 请求的代码数上限
-const WSS_CHUNK: usize = 1000;
 
 /// Wind 查不到的债券，在这段时间内直接返回上次的错误，不再重复请求
 const BOND_FAILURE_TTL: Duration = Duration::from_secs(600);
@@ -196,40 +189,6 @@ where
         .map_err(|_| anyhow!("Wind worker thread panicked"))?
 }
 
-/// Wind 代码的市场后缀
-pub(super) fn market_suffix(market: Market) -> &'static str {
-    match market {
-        Market::IB => "IB",
-        Market::SH | Market::SSE => "SH",
-        Market::SZ | Market::SZE => "SZ",
-    }
-}
-
-fn get_coupon_type(typ: &str) -> Result<CouponType> {
-    match typ {
-        "附息" => Ok(CouponType::CouponBear),
-        "到期一次还本付息" => Ok(CouponType::OneTime),
-        "贴现" => Ok(CouponType::ZeroCoupon),
-        typ => bail!("Cannot infer coupon type from Wind: {}", typ),
-    }
-}
-
-fn get_interest_type(typ: &str) -> Result<InterestType> {
-    match typ {
-        "固定利率" => Ok(InterestType::Fixed),
-        "浮动利率" => Ok(InterestType::Floating),
-        "累进利率" => Ok(InterestType::Progressive),
-        "零息" => Ok(InterestType::Zero),
-        typ => bail!("Cannot infer interest type from Wind: {}", typ),
-    }
-}
-
-#[inline]
-fn round(f: f64, precision: i32) -> f64 {
-    let factor = 10f64.powi(precision);
-    (f * factor).round() / factor
-}
-
 /// 是否带提前还本（分期还本）条款：wss `prepaymethod` 有值（如“减面额”）即是，子弹券为空
 fn has_prepayment_clause(data: &Data, code: &str) -> bool {
     data.at(0, code, "prepaymethod")
@@ -242,8 +201,8 @@ fn has_prepayment_clause(data: &Data, code: &str) -> bool {
 /// `wset("cashflow", "windcode=...")` 给出完整生命周期的现金流（含已支付部分，与估值日无关），
 /// `accrued_principal_per_cny100par` 是每 100 元原始面值在该日偿还的本金，日期为名义付息日。
 /// 只取本金这一列：利息由 `Bond::cash_flows` 按还本计划自己算（已逐期核对与 Wind 一致）。
-/// 只在到期日一次还清的（条款是发行人选择权等）返回空计划，即子弹券。
-fn fetch_amortization(wind: &Wind, code: &str, maturity: Option<chrono::NaiveDate>) -> Result<Vec<Amortization>> {
+/// 到期一次还清的计划由共享校验层归一为子弹券。
+fn fetch_amortization(wind: &Wind, code: &str) -> Result<Vec<Amortization>> {
     let data = wind.wset("cashflow", format!("windcode={code}"))?;
     let (rows, fields) = (data.codes().len(), data.fields().len());
     ensure!(rows > 0 && fields > 0, "Wind returns no cash flow for bond {code}");
@@ -265,82 +224,28 @@ fn fetch_amortization(wind: &Wind, code: &str, maturity: Option<chrono::NaiveDat
         let date = date.ok_or_else(|| anyhow!("Invalid cash flow date of bond {code} in row {row}"))?;
         schedule.push(Amortization::new(date, principal));
     }
-    if schedule.len() == 1 && Some(schedule[0].date) == maturity {
-        schedule.clear();
-    }
     Ok(schedule)
 }
 
 fn parse_bond(data: &Data, code: &str) -> Result<Bond> {
-    // Wind 对查不到的代码不报错，整行返回空值
-    let get = |field: &str| data.at(0, code, field).filter(|v| !v.is_empty());
-    let field = |name: &'static str| {
-        get(name).ok_or_else(|| anyhow!("Wind returns no {} for bond {}", name, code))
-    };
-
-    let cp_type = get_coupon_type(field("coupon")?.as_str().unwrap_or_default())?;
-    // Wind 把贴现债的利率类型也标成"固定利率"，与 china_money / wind_sql 的口径对齐成零息
-    let interest_type = if let CouponType::ZeroCoupon = cp_type {
-        InterestType::Zero
-    } else {
-        get_interest_type(field("interesttype")?.as_str().unwrap_or_default())?
-    };
-    let (base_rate, rate_spread) = if let InterestType::Floating = interest_type {
-        bail!("Get base rate & rate spread for floating bond from Wind is not implemented yet");
-    } else {
-        (None, None)
-    };
-    let inst_freq = match cp_type {
-        CouponType::CouponBear => field("interestfrequency")?
-            .as_i64()
-            .ok_or_else(|| anyhow!("Invalid interest frequency for bond {}", code))?
-            as i32,
-        CouponType::OneTime => 1,
-        CouponType::ZeroCoupon => 0,
-    };
-    let day_count = get("actualbenchmark")
-        .and_then(|v| v.as_str())
-        .map(|s| {
-            BondDayCount::from_str(s).unwrap_or_else(|_| {
-                eprintln!("Unknown day count {s} for bond {code}, use default");
-                BondDayCount::default()
-            })
+    let fields = super::super::wind_info::WIND_FIELDS
+        .split(',')
+        .map(|field| {
+            let value = data
+                .at(0, code, field)
+                .map(|v| match v {
+                    wind_rs::Value::Empty => serde_json::Value::Null,
+                    wind_rs::Value::Str(s) => serde_json::Value::String(s.clone()),
+                    wind_rs::Value::Date(_) => {
+                        serde_json::json!(v.as_date().map(|d| d.to_string()))
+                    }
+                    _ => serde_json::json!(v.as_f64()),
+                })
+                .unwrap_or(serde_json::Value::Null);
+            (field.to_string(), value)
         })
-        .unwrap_or_default();
-    let market = code
-        .split_once('.')
-        .and_then(|(_, m)| m.parse::<Market>().ok())
-        .unwrap_or_default();
-
-    Ok(Bond {
-        bond_code: SmallStr::new(code),
-        mkt: market,
-        abbr: field("sec_name")?.to_string().into(),
-        par_value: get("latestpar").and_then(|v| v.as_f64()).unwrap_or(100.),
-        cp_type,
-        interest_type,
-        // Wind 的票面利率是百分数
-        cp_rate: round(
-            field("couponrate")?
-                .as_f64()
-                .ok_or_else(|| anyhow!("Invalid coupon rate for bond {}", code))?
-                * 0.01,
-            8,
-        ),
-        base_rate,
-        rate_spread,
-        inst_freq,
-        carry_date: field("carrydate")?
-            .as_date()
-            .ok_or_else(|| anyhow!("Invalid carry date for bond {}", code))?,
-        maturity_date: field("maturitydate")?
-            .as_date()
-            .ok_or_else(|| anyhow!("Invalid maturity date for bond {}", code))?,
-        day_count,
-        issue_price: get("issue_issueprice").and_then(|v| v.as_f64()),
-        // 有提前还本条款的先留空(未知)，由 wind_download_batch 再查 wset 补上
-        amortization: (!has_prepayment_clause(data, code)).then(Vec::new),
-    })
+        .collect();
+    super::super::wind_info::parse_bond(&fields, code)
 }
 
 impl Bond {
@@ -357,7 +262,7 @@ impl Bond {
     /// wss 支持多代码多字段，一次请求就能取回整批（不是逐只循环）。
     /// 实测单次请求上限在 5000~10000 只之间，超限会直接报错而不是静默截断，
     /// 所以按 [`WSS_CHUNK`] 分批，留足余量。
-    pub fn wind_download_batch(codes: &[&str]) -> Result<Vec<Result<Bond>>> {
+    pub(super) fn wind_download_batch_native(codes: &[&str]) -> Result<Vec<Result<Bond>>> {
         let options = format!(
             "tradeDate={}",
             chrono::Local::now().date_naive().format("%Y%m%d")
@@ -382,22 +287,21 @@ impl Bond {
             }
         }
         // 带提前还本条款的券(一般只占少数)再逐只取还本计划; 取不到时保持未知, 不影响下载本身
-        let pending: Vec<(usize, String, chrono::NaiveDate)> = bonds
+        let pending: Vec<(usize, String)> = bonds
             .iter()
             .enumerate()
             .filter_map(|(i, b)| match b {
                 Some(Ok(b)) if b.amortization.is_none() => {
-                    Some((i, codes[i].to_string(), b.maturity_date))
+                    Some((i, codes[i].to_string()))
                 }
                 _ => None,
             })
             .collect();
         if !pending.is_empty() {
-            let request: Vec<(String, Option<chrono::NaiveDate>)> =
-                pending.iter().map(|(_, c, m)| (c.clone(), Some(*m))).collect();
+            let request: Vec<String> = pending.iter().map(|(_, c)| c.clone()).collect();
             match with_wind(move |wind| Ok(fetch_amortization_many(wind, &request))) {
                 Ok(schedules) => {
-                    for ((i, code, _), schedule) in pending.iter().zip(schedules) {
+                    for ((i, code), schedule) in pending.iter().zip(schedules) {
                         if let Some(Ok(bond)) = &mut bonds[*i] {
                             set_amortization(bond, code, schedule);
                         }
@@ -421,7 +325,7 @@ impl Bond {
         for (chunk_idx, chunk) in codes.chunks(WSS_CHUNK).enumerate() {
             let request: Vec<String> = chunk.to_vec();
             let data = with_wind(move |wind| {
-                Ok(wind.wss(request, "sec_name,maturitydate,prepaymethod", ())?)
+                Ok(wind.wss(request, "sec_name,prepaymethod", ())?)
             })?;
             for (j, code) in chunk.iter().enumerate() {
                 let i = chunk_idx * WSS_CHUNK + j;
@@ -436,15 +340,7 @@ impl Bond {
                 }
             }
             if !pending.is_empty() {
-                let request: Vec<(String, Option<chrono::NaiveDate>)> = pending
-                    .iter()
-                    .map(|&i| {
-                        let maturity = data
-                            .at(0, &codes[i], "maturitydate")
-                            .and_then(|v| v.as_date());
-                        (codes[i].clone(), maturity)
-                    })
-                    .collect();
+                let request: Vec<String> = pending.iter().map(|&i| codes[i].clone()).collect();
                 let schedules = with_wind(move |wind| Ok(fetch_amortization_many(wind, &request)))?;
                 for (&i, schedule) in pending.iter().zip(schedules) {
                     out[i] = schedule.ok();
@@ -459,24 +355,19 @@ impl Bond {
 /// 在 Wind 会话线程上逐只取还本计划（wset 不支持一次查多只）
 fn fetch_amortization_many(
     wind: &Wind,
-    request: &[(String, Option<chrono::NaiveDate>)],
+    request: &[String],
 ) -> Vec<Result<Vec<Amortization>>> {
     request
         .iter()
-        .map(|(code, maturity)| fetch_amortization(wind, code, *maturity))
+        .map(|code| fetch_amortization(wind, code))
         .collect()
 }
 
 /// 校验后写入还本计划；取不到或校验不过时保持未知（按子弹券计算）并提示
 fn set_amortization(bond: &mut Bond, code: &str, schedule: Result<Vec<Amortization>>) {
-    let result = schedule.and_then(|schedule| {
-        let mut candidate = bond.clone();
-        candidate.amortization = Some(schedule);
-        candidate.validate_amortization()?;
-        Ok(candidate.amortization)
-    });
+    let result = schedule.and_then(|schedule| super::super::wind_info::set_amortization(bond, schedule));
     match result {
-        Ok(schedule) => bond.amortization = schedule,
+        Ok(()) => (),
         Err(e) => eprintln!(
             "Warning: Bond {code} has a prepayment clause but its amortization schedule \
              could not be loaded from Wind ({e:#}); it is priced as a bullet bond for now"

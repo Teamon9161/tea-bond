@@ -381,6 +381,9 @@ impl TfEvaluator {
         }
     }
 
+    /// 历史接口返回 duration × 每百元全价，即 -dP/dy，尚未乘以 1bp。
+    /// 换算中债每百元面值 BPV 时将返回值除以 10000；这里保留既有单位。
+    /// 久期来自价格导数；其时间权重修正会传导至期货 DV01 和 DV 中性指标。
     pub fn dv01(self) -> Result<f64> {
         let out = self.with_duration()?.with_dirty_price()?;
         Ok(out.duration.unwrap() * out.dirty_price.unwrap())

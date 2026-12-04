@@ -16,6 +16,8 @@ Python wrapper package for the compiled `_pybond` extension, including pandas/Po
 - Keep high-level wrappers thin over the Rust extension and FFI layer; shared expression/plugin helpers live in `polars_utils.py`.
 - Update `pybond.pyi` when public Python-facing classes, methods, or function signatures change.
 
+- `Bond.download` accepts a scalar code (returns one object) or a list (returns a list, including singleton/empty lists); there is no separate Python batch method. Downloads return fresh objects and force refresh; `save=False` updates only memory. WindPy response handling in `download.py` delegates mapping/validation to Rust; `fetch_symbols` can skip existing JSON, but forced downloads pass `skip=False`. Batched writes refresh the disk map once.
+
 <!-- zr:files -->
 - `__init__.py` — class TfEvaluator, def update_info (~273 tok)
 - `bond.py` — class Bond (~1783 tok)

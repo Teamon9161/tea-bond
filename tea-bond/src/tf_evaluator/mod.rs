@@ -105,7 +105,7 @@ mod tests {
         assert_approx_eq(evaluator.accrued_interest, 0.6381593406593407);
         assert_approx_eq(evaluator.dirty_price, 100.63595079737546);
         assert_approx_eq(evaluator.clean_price, 99.99779145671612);
-        assert_approx_eq(evaluator.duration, 8.48901852420599);
+        assert_approx_eq(evaluator.duration, 8.489724142586876);
         assert_approx_eq(evaluator.cf, 0.9725);
         assert_approx_eq(evaluator.basis_spread, -2.6009585432838946);
         assert_approx_eq(evaluator.carry, 0.04402820079777488);
@@ -138,7 +138,7 @@ mod tests {
         assert_approx_eq(evaluator.accrued_interest, 0.6381593406593407);
         assert_approx_eq(evaluator.dirty_price, 100.63595079737546);
         assert_approx_eq(evaluator.clean_price, 99.99779145671612);
-        assert_approx_eq(evaluator.duration, 8.48901852420599);
+        assert_approx_eq(evaluator.duration, 8.489724142586876);
         assert_approx_eq(evaluator.cf, 0.9731);
         assert_approx_eq(evaluator.basis_spread, -0.795906543283877);
         assert_approx_eq(evaluator.carry, 0.24924742988075288);
@@ -171,7 +171,7 @@ mod tests {
         assert_approx_eq(evaluator.accrued_interest, 1.1002747252747254);
         assert_approx_eq(evaluator.dirty_price, 104.6157328976577);
         assert_approx_eq(evaluator.clean_price, 103.51545817238296);
-        assert_approx_eq(evaluator.duration, 8.360691052983789);
+        assert_approx_eq(evaluator.duration, 8.3609292167684);
         assert_approx_eq(evaluator.cf, 0.9743);
         assert_approx_eq(evaluator.basis_spread, 1.4624046723829593);
         assert_approx_eq(evaluator.carry, 0.45174629893566354);
@@ -252,6 +252,55 @@ mod tests {
                 .net_basis_spread
                 .unwrap();
             assert!(nb.abs() < 1e-8, "net basis {nb} != 0");
+        }
+    }
+
+    #[test]
+    fn test_dv_neutral_metrics_match_price_sensitivity() {
+        // Derive sensitivities from prices independently of the duration formula.
+        let sensitivity = |e: &TfEvaluator| {
+            let h = 1e-6;
+            let price = |y| {
+                e.bond
+                    .calc_dirty_price_with_ytm(y, e.date, None, None)
+                    .unwrap()
+            };
+            (price(e.bond.ytm() - h) - price(e.bond.ytm() + h)) / (2. * h)
+        };
+        for e in future_ytm_scenarios() {
+            let cash_dv = sensitivity(&e);
+            assert!((e.clone().dv01().unwrap() - cash_dv).abs() < 2e-5);
+
+            let ctd = BondYtm::new(
+                Bond {
+                    carry_date: NaiveDate::from_ymd_opt(2020, 6, 15).unwrap(),
+                    maturity_date: NaiveDate::from_ymd_opt(2033, 6, 15).unwrap(),
+                    cp_rate: 0.025,
+                    inst_freq: 1,
+                    amortization: Some(vec![]),
+                    ..Default::default()
+                },
+                0.023,
+            );
+            let ctd_e = TfEvaluator {
+                bond: ctd.clone(),
+                dirty_price: None,
+                duration: None,
+                cf: None,
+                ..e.clone()
+            }
+            .with_cf()
+            .unwrap();
+            let future_dv = sensitivity(&ctd_e) / ctd_e.cf.unwrap();
+            assert!((e.clone().future_dv01(Some(ctd.clone())).unwrap() - future_dv).abs() < 2e-5);
+
+            let neutral_cf = cash_dv / future_dv;
+            assert!((e.clone().neutral_cf(ctd.clone()).unwrap() - neutral_cf).abs() < 1e-8);
+            let priced = e.clone().with_clean_price().unwrap().with_carry().unwrap();
+            let expected = priced.clean_price.unwrap()
+                - neutral_cf * priced.future.price
+                - priced.carry.unwrap();
+            assert!((e.neutral_net_basis_spread(ctd).unwrap() - expected).abs() < 1e-6);
         }
     }
 

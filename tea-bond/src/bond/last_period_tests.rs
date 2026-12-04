@@ -43,6 +43,7 @@ fn cnbd_2005030_discounts_to_monday() {
 #[test]
 fn cnbd_leap_coupon_year_still_discounts_on_365() {
     // 2005063.IB, CNBD 2025-01-06. The final coupon year includes 2024-02-29.
+    // Historical observation only: the June 2026 methodology specifies actual interest-year TY.
     let bond = Bond {
         cp_rate: 0.029,
         carry_date: d(2020, 2, 24),
@@ -208,7 +209,7 @@ fn early_full_repayment_uses_cash_flow_date_before_contract_maturity() {
 }
 
 #[test]
-fn multi_period_and_zero_count_keep_the_existing_formulas() {
+fn multi_period_prices_and_zero_count_keep_the_existing_formulas() {
     let bullet = bond(d(2027, 5, 8));
     let amortizing = Bond {
         amortization: Some(vec![

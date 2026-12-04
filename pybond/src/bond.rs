@@ -65,6 +65,30 @@ pub fn download_bond(code: &str) -> PyResult<PyBond> {
     Ok(bond.into())
 }
 
+#[cfg(feature = "download")]
+#[pyfunction(name = "_download_bonds")]
+#[pyo3(signature = (codes, path=None, save=true))]
+pub fn download_bonds(
+    codes: Vec<String>,
+    path: Option<PathBuf>,
+    save: bool,
+) -> PyResult<Vec<PyBond>> {
+    let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+    let results = Bond::download_batch(&refs)?;
+    let mut bonds = Vec::new();
+    let mut errors = Vec::new();
+    for (code, result) in codes.iter().zip(results) {
+        match result {
+            Ok(bond) => bonds.push(bond),
+            Err(e) => errors.push(format!("{code}: {e:#}")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(PyValueError::new_err(errors.join("\n")));
+    }
+    crate::wind::persist_downloads(bonds, path, save)
+}
+
 /// Re-read a bond's JSON file (bypassing the bond map cache) and write it into
 /// the map cache, flushing the map to disk. Used after the WindPy download path,
 /// which only writes the JSON file.

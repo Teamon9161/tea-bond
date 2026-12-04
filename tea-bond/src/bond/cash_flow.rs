@@ -9,7 +9,7 @@
 //!   没有还本计划时，按子弹券处理，本金 = `par_value`；多期保留原有运算，末期单利按 SSE 兑付日折现。
 
 use super::Bond;
-use super::enums::CouponType;
+use super::enums::{BondDayCount, CouponType};
 use super::impl_traits::{deserialize_date, serialize_date};
 use anyhow::{Result, bail, ensure};
 use chrono::{Datelike, NaiveDate};
@@ -44,7 +44,7 @@ impl Amortization {
 pub struct CashFlow {
     /// 支付日（名义付息日；最后一期为到期日）
     pub date: NaiveDate,
-    /// 利息 = 票面利率 × 该期期初剩余本金 / 年付息次数
+    /// 附息券：票面利率 × 该期期初剩余本金 / 年付息次数；一次还本付息券为存续期全部利息
     pub coupon: f64,
     /// 当日偿还的本金
     pub principal: f64,
@@ -124,11 +124,21 @@ impl PricingFlows {
         }
     }
 
-    /// 麦考利久期: 先累加全部利息项, 再累加本金项(与引入还本计划前的求和顺序一致)
+    /// 麦考利久期: 多期时间权重与复利折现指数一致；先累加利息，再累加本金。
+    /// w 是距下一付息日的剩余周期比例，i 从 0 开始；时间为 (w+i)/f。
+    /// 对 CF/(1+y/f)^(w+i) 求导后，修正久期恰为此久期除以 (1+y/f)。
+    /// 用 remain_days/365 替代 w/f 会破坏导数一致性，尤其是闰年和半年付息券。
     pub fn macaulay_duration(&self, ytm: f64, inst_freq: f64, remain_days: f64, ty: f64) -> f64 {
+        let w = remain_days / ty;
+        let multiple_periods = self.len() > 1;
         let discounted = |i: f64, amount: f64| {
-            let discount_factor = (1. + ytm / inst_freq).powf(remain_days / ty + i);
-            let time = remain_days / 365. + i / inst_freq;
+            let discount_factor = (1. + ytm / inst_freq).powf(w + i);
+            let time = if multiple_periods {
+                (w + i) / inst_freq
+            } else {
+                // 末期单利由 Bond 处理；这里保留 n=0 等历史边界的时间口径。
+                remain_days / 365. + i / inst_freq
+            };
             (amount / discount_factor, time)
         };
         let (mut p, mut pt) = (0., 0.);
@@ -297,7 +307,8 @@ impl Bond {
             Some(n) => n,
             None => self.remain_cp_num(date, None)?,
         };
-        // 只剩最后一期(或已越过到期日)时仍保留一笔到期现金流，与原有的单利定价分支一致
+        // 定价兼容路径保留最后一期（含付息次数为 0 的边界）。
+        // 公共 cash_flows 会先排除到期 / 全部还清的情况，不对外返回已支付现金流。
         let count = n.max(1) as usize;
         let mut dates: Vec<NaiveDate> = self.cp_dates_from(next_cp_date)?.take(count).collect();
         // 最后一期是到期日
@@ -427,15 +438,72 @@ impl Bond {
     ///
     /// 子弹券：每期利息 = 票面利率 × `par_value` / 年付息次数，到期日偿还 `par_value`；
     /// 分期还本券：每期利息按该期期初剩余本金计算，还本日支付计划中的本金。
+    /// 到期一次还本付息券：按计息基准累计全部存续期的利息，在到期日一次支付。
     /// 估值日当天支付的现金流视为已支付，不包含在内。
     pub fn cash_flows(&self, date: NaiveDate) -> Result<Vec<CashFlow>> {
+        // 这里描述真实的未来现金流；不改变 pricing_schedule 的历史定价边界行为。
+        if date >= self.maturity_date {
+            return Ok(Vec::new());
+        }
+        if self.is_one_time() {
+            self.validate_amortization()?;
+            return Ok(vec![CashFlow {
+                date: self.maturity_date,
+                coupon: self.cp_rate * self.par_value * self.one_time_interest_years()?,
+                principal: self.par_value,
+            }]);
+        }
+        if self.is_amortizing() && self.remain_principal(date)? <= ZERO_PRINCIPAL {
+            return Ok(Vec::new());
+        }
         Ok(self.cash_flow_schedule(date, None, None)?.flows)
+    }
+
+    /// 一次还本付息券的计息期限。Act/Act 按起息日周年分段，不用天数 / 365 向下取整，
+    /// 避免闰年把整年误算成一年多；不足整年的部分按该计息年度实际天数折算。
+    fn one_time_interest_years(&self) -> Result<f64> {
+        use crate::day_counter::{DayCountRule, THIRTY};
+        use chrono::Months;
+        let (start, end) = (self.carry_date, self.maturity_date);
+        ensure!(
+            end > start,
+            "Bond {}: maturity must follow carry date",
+            self.bond_code()
+        );
+        let days = (end - start).num_days() as f64;
+        Ok(match self.day_count {
+            BondDayCount::Act365 | BondDayCount::Act365F => days / 365.,
+            BondDayCount::Act360 => days / 360.,
+            BondDayCount::Thirty365 => THIRTY.count_days(start, end) as f64 / 365.,
+            BondDayCount::Thirty360 => THIRTY.count_days(start, end) as f64 / 360.,
+            BondDayCount::ActAct => {
+                let mut years = (end.year() - start.year()) as u32;
+                if start + Months::new(years * 12) > end {
+                    years -= 1;
+                }
+                let pre = start + Months::new(years * 12);
+                if pre == end {
+                    years as f64
+                } else {
+                    let next = start + Months::new((years + 1) * 12);
+                    years as f64 + (end - pre).num_days() as f64 / (next - pre).num_days() as f64
+                }
+            }
+            _ => bail!(
+                "Bond {}: unsupported day count for one-time cash flow: {:?}",
+                self.bond_code(),
+                self.day_count
+            ),
+        })
     }
 
     /// 加权平均剩余期限（Weighted Average Life，按本金加权，单位：年）
     ///
     /// 子弹券与 [`Bond::remain_year`] 逐位相同；分期还本券是各笔未来还本距估值日年数的本金加权平均。
     pub fn wal(&self, date: NaiveDate) -> Result<f64> {
+        if !self.is_amortizing() {
+            return Ok(self.remain_year(date));
+        }
         let flows = self.cash_flows(date)?;
         let total: f64 = flows.iter().map(|cf| cf.principal).sum();
         ensure!(
@@ -552,6 +620,149 @@ mod tests {
     }
 
     #[test]
+    fn cash_flows_exclude_maturity_and_fully_repaid_bonds() {
+        for bond in [
+            bullet(),
+            equal_amortizing(),
+            Bond {
+                cp_type: CouponType::ZeroCoupon,
+                inst_freq: 0,
+                ..bullet()
+            },
+            Bond {
+                cp_type: CouponType::OneTime,
+                ..bullet()
+            },
+        ] {
+            let maturity = bond.maturity_date;
+            assert_eq!(
+                bond.cash_flows(maturity - chrono::Days::new(1))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(bond.cash_flows(maturity).unwrap().is_empty());
+            assert!(
+                bond.cash_flows(maturity + chrono::Days::new(1))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let early = Bond {
+            amortization: Some(vec![Amortization::new(d(2028, 6, 15), 100.)]),
+            ..bullet()
+        };
+        assert!(early.cash_flows(d(2028, 6, 14)).unwrap()[0].principal > 0.);
+        assert!(early.cash_flows(d(2028, 6, 15)).unwrap().is_empty());
+        assert!(early.cash_flows(d(2029, 1, 1)).unwrap().is_empty());
+        assert!(early.wal(d(2028, 6, 15)).is_err());
+    }
+
+    #[test]
+    fn one_time_cash_flow_pays_all_years_interest() {
+        let bond = Bond {
+            cp_type: CouponType::OneTime,
+            ..bullet()
+        };
+        for date in [bond.carry_date, d(2027, 6, 16), d(2030, 6, 14)] {
+            assert_eq!(
+                bond.cash_flows(date).unwrap(),
+                vec![CashFlow {
+                    date: bond.maturity_date,
+                    coupon: 30.,
+                    principal: 100.,
+                }]
+            );
+        }
+        let one_year = Bond {
+            maturity_date: d(2021, 6, 15),
+            ..bond
+        };
+        assert_eq!(one_year.cash_flows(d(2020, 6, 16)).unwrap()[0].coupon, 3.);
+    }
+
+    #[test]
+    fn one_time_interest_respects_day_count_and_leap_anniversaries() {
+        let bond = Bond {
+            cp_type: CouponType::OneTime,
+            carry_date: d(2024, 2, 29),
+            maturity_date: d(2025, 2, 28),
+            ..bullet()
+        };
+        assert_eq!(bond.cash_flows(bond.carry_date).unwrap()[0].coupon, 3.);
+        let stub = Bond {
+            maturity_date: d(2024, 8, 29),
+            ..bond.clone()
+        };
+        assert_eq!(
+            stub.cash_flows(stub.carry_date).unwrap()[0].coupon,
+            3. * 182. / 365.
+        );
+        for (day_count, denominator) in
+            [(BondDayCount::Act360, 360.), (BondDayCount::Act365F, 365.)]
+        {
+            let fixed = Bond {
+                day_count,
+                maturity_date: d(2028, 2, 29),
+                ..bond.clone()
+            };
+            let expected =
+                3. * (fixed.maturity_date - fixed.carry_date).num_days() as f64 / denominator;
+            assert!(
+                (fixed.cash_flows(fixed.carry_date).unwrap()[0].coupon - expected).abs() < 1e-12
+            );
+        }
+    }
+
+    #[test]
+    fn bullet_wal_fast_path_includes_zero_coupon_and_maturity_boundaries() {
+        for cp_type in [
+            CouponType::CouponBear,
+            CouponType::ZeroCoupon,
+            CouponType::OneTime,
+        ] {
+            let bond = Bond {
+                cp_type,
+                inst_freq: if cp_type == CouponType::ZeroCoupon {
+                    0
+                } else {
+                    2
+                },
+                ..bullet()
+            };
+            for date in [
+                bond.carry_date,
+                d(2024, 2, 29),
+                bond.maturity_date,
+                d(2030, 7, 1),
+            ] {
+                assert_eq!(
+                    bond.wal(date).unwrap().to_bits(),
+                    bond.remain_year(date).to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_public_cash_flows_do_not_change_bullet_pricing_boundary() {
+        let bond = bullet();
+        let date = bond.maturity_date;
+        assert!(bond.cash_flows(date).unwrap().is_empty());
+        let schedule = bond.pricing_schedule(date, None, None).unwrap();
+        assert_eq!(schedule.flows.len(), 0);
+        assert_eq!(schedule.flows.first_amount(), 103.);
+        let next = d(2031, 6, 15);
+        let expected = 103. / (1. + 0.025 * (next - date).num_days() as f64 / 365.);
+        assert_eq!(
+            bond.calc_dirty_price_with_ytm(0.025, date, None, None)
+                .unwrap()
+                .to_bits(),
+            expected.to_bits()
+        );
+    }
+
+    #[test]
     fn equal_amortization_cash_flows() {
         let bond = equal_amortizing();
         let flows = bond.cash_flows(d(2024, 3, 1)).unwrap();
@@ -601,8 +812,8 @@ mod tests {
                 let dn = bond.calc_dirty_price_with_ytm(ytm - h, date, None, None).unwrap();
                 let numeric = -(up - dn) / (2. * h) / dirty;
                 let duration = bond.calc_duration(ytm, date, None, None).unwrap();
-                // 解析久期按 剩余天数/365 计时, 数值久期按 剩余天数/当期天数 计, 只差闰年那一点
-                assert!((duration - numeric).abs() / numeric < 2e-3, "{date} {duration} {numeric}");
+                // 单利和复利的修正久期均与价格对收益率的数值导数一致。
+                assert!((duration - numeric).abs() < 1e-8, "{date} {duration} {numeric}");
                 if date < d(2026, 6, 15) {
                     assert!(duration < bullet.calc_duration(ytm, date, None, None).unwrap());
                 }

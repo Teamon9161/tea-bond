@@ -8,6 +8,8 @@ mod resolve;
 mod impl_convert;
 mod impl_traits;
 mod io;
+#[doc(hidden)]
+pub mod wind_info;
 
 pub use bond_ytm::BondYtm;
 pub use cached_bond::CachedBond;
@@ -26,6 +28,8 @@ use tea_calendar::{Calendar, china::SSE};
 
 #[cfg(test)]
 mod last_period_tests;
+#[cfg(test)]
+mod duration_tests;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Bond {
@@ -392,6 +396,9 @@ impl Bond {
     }
 
     /// 末期单利的实际剩余年数。中国债券兑付日暂统一按 SSE 日历顺延，使用 Actual/365。
+    /// SSE 与固定 365 是已验证样本采用的支付 / 折现约定，不是中债所有券的通用规则。
+    /// 中债 2026-06 版方法正文第 2–3 页规定分母为当前计息年度实际天数 TY；
+    /// 与历史 2025 闰年样本的固定 365 结果仍需按版本 / 日计数基准核实，见 .memory/inbox.md。
     /// 提前还清的券以最后一笔现金流日期为准，而不是合同到期日。
     /// 名义支付日当天及之后保留历史定价边界（特别是 Bullet.n = 0）。
     fn last_payment_years(&self, date: NaiveDate, sch: &PricingSchedule) -> Option<f64> {
@@ -439,6 +446,7 @@ impl Bond {
         remain_cp_num: Option<i32>,
     ) -> Result<f64> {
         if self.is_zero_coupon() {
+            // TODO: 旧零息路径的时间口径与反算 YTM / 修正久期尚未统一；见 .memory/inbox.md。
             let remain_year = self.remain_year(date);
             assert!(remain_year < 1.);
             return Ok(self.par_value / (1.0 + ytm * remain_year));
@@ -547,6 +555,7 @@ impl Bond {
         remain_cp_num: Option<i32>,
     ) -> Result<f64> {
         if self.is_zero_coupon() {
+            // TODO: 保留旧值；单利价格的修正久期应为 t/(1+y*t)，不是直接返回 t。
             return Ok(self.remain_year(date));
         }
         let ytm = self.check_ytm(ytm);

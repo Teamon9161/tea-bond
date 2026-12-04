@@ -1,22 +1,24 @@
 from __future__ import annotations
 
 import os
-import sys
-from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .pybond import Bond as _BondRS
-from .pybond import Future, download_bond, reload_bond_json
+from .pybond import Future, _download_bonds, _load_downloaded_bonds
 
 if TYPE_CHECKING:
     from datetime import date
 
 
-WIND_AVAILABLE = find_spec("WindPy") is not None
-# Windows / Linux 上 rust 侧内置了 Wind 下载（拿得到发行价等字段），
-# 所以不必再走 WindPy；公开接口回退已移除，rust 侧失败会直接报错
-RUST_WIND_AVAILABLE = sys.platform in ("win32", "linux")
+def _normalize_bond_code(code):
+    bare, _, market = str(code).partition(".")
+    market = market.upper() if market else "IB"
+    market = {"SSE": "SH", "SZE": "SZ"}.get(market, market)
+    if not bare or market not in ("IB", "SH", "SZ"):
+        raise ValueError(f"Invalid bond code: {code}")
+    return f"{bare}.{market}"
+
 
 if os.environ.get("BONDS_INFO_PATH") is not None:
     bonds_info_environ_flag = True
@@ -93,74 +95,42 @@ class Bond(_BondRS):
 
     @staticmethod
     def download(
-        code: str, path: str | None = None, source: str | None = None, save=True
-    ):
+        code: str | int | list[str | int],
+        path: str | Path | None = None,
+        source: str | None = None,
+        save: bool = True,
+    ) -> _BondRS | list[_BondRS]:
+        """Download fresh metadata, returning one bond or a list matching the input.
+
+        A list uses batched wss requests (up to 1000 unique codes each), preserving
+        input order and duplicates; an empty list returns []. Native Wind falls
+        back to WindPy. source="wind" forces WindPy; PYBOND_WIND_SOURCE=wind also
+        applies to automatic downloads, including Polars. save=False updates only
+        the process cache. Prepayment clauses trigger a per-bond cashflow wset.
         """
-        Download bond information from a specified source.
+        import json
 
-        This method downloads bond information for a given bond code from either Wind or Rust.
-        If no source is specified, it defaults to Rust on Windows / Linux, where the Rust layer
-        talks to the local Wind terminal itself; on other platforms it defaults to Wind when the
-        WindPy module is available and falls back to Rust otherwise.
+        if source not in (None, "rust", "wind"):
+            raise ValueError("source must be 'rust', 'wind', or None")
+        single = isinstance(code, (str, int))
+        if not single and not isinstance(code, list):
+            raise TypeError("code must be a bond code or a list of bond codes")
+        codes = [code] if single else code
+        # Normalize without importing WindPy on the successful native path.
+        normalized = [_normalize_bond_code(item) for item in codes]
+        unique = list(dict.fromkeys(normalized))
+        if not unique:
+            return []
+        if source == "wind":
+            from .download import fetch_symbols
 
-        If the source is 'rust', the Rust layer downloads from the local Wind terminal on
-        Windows / Linux. If that fails, the error is printed and, when WindPy is available,
-        this falls back to downloading via WindPy instead of raising immediately.
-
-        Args:
-            code (str): The bond code in the format 'XXXXXX.YY'. The code must include a dot.
-            path (str | None): The directory path where the downloaded bond information should be saved.
-                              If None, the default path is used.
-            source (str | None): The source from which to download the bond information. Valid options are
-                                'wind' or 'rust'. If None, the source is automatically determined.
-            save (bool): Whether to save the downloaded bond information to the specified path.
-                        Defaults to True.
-
-        Returns:
-            Bond: The downloaded bond object if the source is 'rust' and save is False.
-                  Otherwise, returns None.
-
-        Raises:
-            AssertionError: If the code is not in the correct format or if the source is invalid.
-        """
-        if source is None:
-            # Windows / Linux 交给 rust 侧（直接走 Wind，失败了且装了 WindPy 才退回 WindPy），
-            # 其余平台 rust 侧连不上 Wind，有 WindPy 就先用 WindPy
-            if RUST_WIND_AVAILABLE:
-                source = "rust"
-            else:
-                source = "wind" if WIND_AVAILABLE else "rust"
-        assert "." in code, "code should be in the format of XXXXXX.YY"
-        assert source in ("wind", "rust")
-        if source == "rust":
-            # let rust side handle the download; Bond::download() already
-            # announces the attempt, no need to print it again here
-            try:
-                bond = download_bond(code)
-            except Exception as e:
-                if not WIND_AVAILABLE:
-                    raise
-                print(f"Rust download failed for {code}: {e}")
-                print(f"Falling back to WindPy for {code}")
-                source = "wind"
-            else:
-                if save:
-                    bond.save(path)
-                return bond
-
-        # source == "wind", either requested directly or as a fallback above
-        from .download import fetch_symbols, login
-
-        print(f"Start downloading bond info for {code} from Wind")
-        login()
-        if save:
-            # fetch_symbols 默认存到当前目录下的 bonds_info，与 rust 侧默认路径不一致
-            path = bonds_info_path if path is None else Path(path)
-        fetch_symbols([code], save=save, save_folder=path)
-        if save:
-            # fetch_symbols 只写了 json，还要把它刷进 bonds_info.map，
-            # 否则新进程会先读到 map 里的旧数据
-            reload_bond_json(code, path)
+            data = fetch_symbols(unique, save=False, skip=False)
+            bonds = _load_downloaded_bonds(json.dumps(data, allow_nan=False), path, save)
+        else:
+            bonds = _download_bonds(unique, path=path, save=save)
+        by_code = {bond.full_code: bond for bond in bonds}
+        result = [by_code[item] for item in normalized]
+        return result[0] if single else result
 
     def accrued_interest(
         self, date: date, cp_dates: tuple[date, date] | None = None
