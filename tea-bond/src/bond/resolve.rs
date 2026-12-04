@@ -1,4 +1,4 @@
-//! 自动补全还本计划（分期还本条款）
+//! 读取债券时自动补全缺失的信息：还本计划（分期还本条款）、贴现券发行价
 //!
 //! `Bond::amortization` 有三种状态：
 //! - `None`：未知。旧版缓存迁移来的、Wind SQL / 手写 json 导入的券都是这样；
@@ -11,10 +11,12 @@
 //! 3. Wind 不可用时按子弹券计算、不写缓存（以后 Wind 可用时会再查），本进程不再尝试 Wind，只警告一次。
 //!
 //! 批量计算（`Bond::ensure_cached`）会把整批未知的券一次查完，而不是逐只查。
+//!
+//! 贴现券的应计利息要用发行价，旧版缓存 / 早期下载的贴现券可能没有：同样在读取时向 Wind 批量补上并落盘。
 
 use super::{Amortization, Bond, CouponType};
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -29,6 +31,31 @@ fn is_unresolved(bond: &Bond) -> bool {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .contains(bond.bond_code())
+}
+
+fn mark_unresolved(bond: &Bond) {
+    UNRESOLVED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(bond.bond_code().to_string());
+}
+
+/// Wind 第一次失败时提示一次，之后本进程不再尝试
+fn wind_failed(e: &anyhow::Error, what: &str, bonds: &[&Bond]) {
+    if !WIND_UNAVAILABLE.swap(true, Ordering::Relaxed) {
+        let sample: Vec<&str> = bonds.iter().take(5).map(|b| b.bond_code()).collect();
+        eprintln!(
+            "Warning: Wind 不可用（{e:#}），无法确认 {} 只债券（{}{}）{what}。\
+             本进程不再尝试 Wind、也不再提示；Wind 可用后重新运行即可自动补全并写入本地缓存。",
+            bonds.len(),
+            sample.join(", "),
+            if bonds.len() > sample.len() {
+                " 等"
+            } else {
+                ""
+            },
+        );
+    }
 }
 
 /// 简称里带这些字的券不会有分期还本条款：国债、国开 / 进出 / 农发等政策性金融债
@@ -47,6 +74,18 @@ impl Bond {
             || NO_AMORTIZATION_KEYWORDS
                 .iter()
                 .any(|k| self.abbr.contains(k))
+    }
+
+    /// 贴现券缺发行价时算不了应计利息，要从 Wind 补
+    #[inline]
+    fn missing_issue_price(&self) -> bool {
+        self.cp_type == CouponType::ZeroCoupon && self.issue_price.is_none()
+    }
+
+    /// 是否还有读取时需要补全的信息
+    #[inline]
+    fn incomplete(&self) -> bool {
+        self.amortization.is_none() || self.missing_issue_price()
     }
 }
 
@@ -75,10 +114,7 @@ fn resolve_amortization(bonds: &[&Bond]) -> Vec<(usize, Bond, bool)> {
             for (&i, schedule) in pending.iter().zip(results) {
                 // Wind 查不到该券：保持未知，本进程不再查
                 let Some(schedule) = schedule else {
-                    UNRESOLVED
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(bonds[i].bond_code().to_string());
+                    mark_unresolved(bonds[i]);
                     continue;
                 };
                 let mut bond = bonds[i].clone();
@@ -86,33 +122,75 @@ fn resolve_amortization(bonds: &[&Bond]) -> Vec<(usize, Bond, bool)> {
                 match bond.validate_amortization() {
                     Ok(()) => out.push((i, bond, true)),
                     Err(e) => {
-                        UNRESOLVED
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(bond.bond_code().to_string());
+                        mark_unresolved(&bond);
                         eprintln!(
-                        "Warning: invalid amortization schedule from Wind ({e:#}); \
+                            "Warning: invalid amortization schedule from Wind ({e:#}); \
                          bond {} is priced as a bullet bond for now",
-                        bond.bond_code()
+                            bond.bond_code()
                         )
                     }
                 }
             }
         }
-        Err(e) => {
-            if !WIND_UNAVAILABLE.swap(true, Ordering::Relaxed) {
-                let sample: Vec<&str> = query.iter().take(5).map(|b| b.bond_code()).collect();
-                eprintln!(
-                    "Warning: Wind 不可用（{e:#}），无法确认 {} 只债券（{}{}）是否带分期还本条款，暂按子弹券计算。\
-                     国债、政策性金融债不受影响。本进程不再尝试 Wind、也不再提示；Wind 可用后重新运行即可自动补全并写入本地缓存。",
-                    query.len(),
-                    sample.join(", "),
-                    if query.len() > sample.len() { " 等" } else { "" },
-                );
-            }
-        }
+        Err(e) => wind_failed(
+            &e,
+            "是否带分期还本条款，暂按子弹券计算（国债、政策性金融债不受影响）",
+            &query,
+        ),
     }
     out
+}
+
+/// 补全一批债券缺失的信息：先补还本计划，再给缺发行价的贴现券补发行价。
+/// 返回 `(下标, 补全后的债券, 是否来自 Wind)`，没有变化的不在结果里
+fn resolve(bonds: &[&Bond]) -> Vec<(usize, Bond, bool)> {
+    let mut out = resolve_amortization(bonds);
+    let pending: Vec<usize> = (0..bonds.len())
+        .filter(|&i| bonds[i].missing_issue_price() && !is_unresolved(bonds[i]))
+        .collect();
+    if pending.is_empty() || WIND_UNAVAILABLE.load(Ordering::Relaxed) {
+        return out;
+    }
+    let query: Vec<&Bond> = pending.iter().map(|&i| bonds[i]).collect();
+    match query_issue_price(&query) {
+        Ok(prices) => {
+            let slot: HashMap<usize, usize> =
+                out.iter().enumerate().map(|(k, r)| (r.0, k)).collect();
+            for (&i, price) in pending.iter().zip(prices) {
+                let Some(price) = price else {
+                    mark_unresolved(bonds[i]);
+                    continue;
+                };
+                match slot.get(&i) {
+                    Some(&k) => {
+                        out[k].1.issue_price = Some(price);
+                        out[k].2 = true;
+                    }
+                    None => {
+                        let mut bond = bonds[i].clone();
+                        bond.issue_price = Some(price);
+                        out.push((i, bond, true));
+                    }
+                }
+            }
+        }
+        Err(e) => wind_failed(&e, "的发行价，贴现券暂时无法计算应计利息 / 净价", &query),
+    }
+    out
+}
+
+#[cfg(feature = "download")]
+fn query_issue_price(bonds: &[&Bond]) -> Result<Vec<Option<f64>>> {
+    let codes: Vec<&str> = bonds.iter().map(|b| b.bond_code()).collect();
+    Ok(Bond::download_batch(&codes)?
+        .into_iter()
+        .map(|r| r.ok().and_then(|b| b.issue_price))
+        .collect())
+}
+
+#[cfg(not(feature = "download"))]
+fn query_issue_price(_bonds: &[&Bond]) -> Result<Vec<Option<f64>>> {
+    anyhow::bail!("tea-bond is built without the `download` feature")
 }
 
 #[cfg(feature = "download")]
@@ -127,13 +205,12 @@ fn query_wind(_bonds: &[&Bond]) -> Result<Vec<Option<Vec<Amortization>>>> {
 
 /// 单只读取时补全：确定下来的写回内存缓存，来自 Wind 的立即落盘
 pub(crate) fn resolve_one(bond: Arc<Bond>) -> Result<Arc<Bond>> {
-    if bond.amortization.is_some()
-        || (!bond.surely_bullet()
-            && (WIND_UNAVAILABLE.load(Ordering::Relaxed) || is_unresolved(&bond)))
-    {
+    let wind_blocked = WIND_UNAVAILABLE.load(Ordering::Relaxed) || is_unresolved(&bond);
+    let local_fix = bond.amortization.is_none() && bond.surely_bullet();
+    if !bond.incomplete() || (wind_blocked && !local_fix) {
         return Ok(bond);
     }
-    match resolve_amortization(&[bond.as_ref()]).pop() {
+    match resolve(&[bond.as_ref()]).pop() {
         Some((_, resolved, from_wind)) => {
             resolved.save_disk(from_wind)?;
             Ok(Arc::new(resolved))
@@ -148,12 +225,12 @@ pub(crate) fn resolve_cached_amortization(bonds: &[Arc<Bond>]) -> Result<()> {
     let unknown: Vec<&Bond> = bonds
         .iter()
         .map(|b| b.as_ref())
-        .filter(|b| b.amortization.is_none())
+        .filter(|b| b.incomplete())
         .collect();
     if unknown.is_empty() {
         return Ok(());
     }
-    let resolved = resolve_amortization(&unknown);
+    let resolved = resolve(&unknown);
     let flush = resolved.iter().any(|(_, _, from_wind)| *from_wind);
     let last = resolved.len().saturating_sub(1);
     for (k, (_, bond, _)) in resolved.iter().enumerate() {
@@ -168,17 +245,33 @@ mod tests {
 
     #[test]
     fn treasury_and_policy_bank_bonds_are_bullet_without_wind() {
-        for abbr in ["24附息国债06", "24国开10", "23进出05", "22农发15", "25特别国债02"] {
-            let bond = Bond { abbr: abbr.into(), ..Default::default() };
+        for abbr in [
+            "24附息国债06",
+            "24国开10",
+            "23进出05",
+            "22农发15",
+            "25特别国债02",
+        ] {
+            let bond = Bond {
+                abbr: abbr.into(),
+                ..Default::default()
+            };
             assert!(bond.surely_bullet(), "{abbr}");
             let resolved = resolve_amortization(&[&bond]);
             assert_eq!(resolved.len(), 1);
             assert_eq!(resolved[0].1.amortization, Some(vec![]));
             assert!(!resolved[0].2);
         }
-        let local = Bond { abbr: "21湖北债150".into(), ..Default::default() };
+        let local = Bond {
+            abbr: "21湖北债150".into(),
+            ..Default::default()
+        };
         assert!(!local.surely_bullet());
-        let zero = Bond { abbr: "25贴现".into(), cp_type: CouponType::ZeroCoupon, ..Default::default() };
+        let zero = Bond {
+            abbr: "25贴现".into(),
+            cp_type: CouponType::ZeroCoupon,
+            ..Default::default()
+        };
         assert!(zero.surely_bullet());
     }
 
@@ -186,8 +279,16 @@ mod tests {
     #[cfg(not(feature = "download"))]
     #[test]
     fn wind_unavailable_keeps_unknown_and_gives_up_once() {
-        let local = Bond { bond_code: "2171394.IB".into(), abbr: "21湖北债150".into(), ..Default::default() };
-        let treasury = Bond { bond_code: "240006.IB".into(), abbr: "24附息国债06".into(), ..Default::default() };
+        let local = Bond {
+            bond_code: "2171394.IB".into(),
+            abbr: "21湖北债150".into(),
+            ..Default::default()
+        };
+        let treasury = Bond {
+            bond_code: "240006.IB".into(),
+            abbr: "24附息国债06".into(),
+            ..Default::default()
+        };
         let resolved = resolve_amortization(&[&local, &treasury]);
         assert_eq!(resolved.len(), 1, "only the treasury is resolved");
         assert_eq!(resolved[0].0, 1);
@@ -196,5 +297,14 @@ mod tests {
         let again = resolve_one(Arc::new(local.clone())).unwrap();
         assert!(again.amortization.is_none());
         assert!(!again.is_amortizing());
+        // 缺发行价的贴现券: 还本计划照样本地补全, 发行价留空等 Wind 可用时再补
+        let bill = Bond {
+            bond_code: "259960.IB".into(),
+            cp_type: CouponType::ZeroCoupon,
+            ..Default::default()
+        };
+        let bill = resolve_one(Arc::new(bill)).unwrap();
+        assert_eq!(bill.amortization, Some(vec![]));
+        assert!(bill.issue_price.is_none());
     }
 }

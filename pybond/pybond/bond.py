@@ -79,16 +79,18 @@ class Bond(_BondRS):
 
     @classmethod
     def from_json(cls, data: str | dict) -> Bond:
-        if isinstance(data, str):
-            import json
+        """由债券信息构造债券, 字段与本地缓存的 json 文件相同(如 mkt、cp_type、day_count)。
 
-            data = json.loads(data)
-        bond = Bond()
+        dict 中的 ``amortization`` 还可以用 ``Bond.amortization`` 支持的任意格式。
+        """
+        if isinstance(data, str):
+            return super().from_json(data)
+        import json
+
+        data = dict(data)
+        amortization = data.pop("amortization", None)
+        bond = super().from_json(json.dumps(data, default=str))
         # 还本计划要在起息日 / 到期日之后设置, 设置时会做校验
-        amortization = data.get("amortization")
-        for k, v in data.items():
-            if k != "amortization":
-                setattr(bond, k, v)
         if amortization is not None:
             bond.amortization = amortization
         return bond

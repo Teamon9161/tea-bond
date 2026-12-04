@@ -34,9 +34,9 @@ pub(crate) fn extract_amortization(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Amort
             let date = dict
                 .get_item("date")?
                 .ok_or_else(|| PyValueError::new_err("amortization item needs a `date` key"))?;
-            let principal = dict
-                .get_item("principal")?
-                .ok_or_else(|| PyValueError::new_err("amortization item needs a `principal` key"))?;
+            let principal = dict.get_item("principal")?.ok_or_else(|| {
+                PyValueError::new_err("amortization item needs a `principal` key")
+            })?;
             (extract_date(&date)?, principal.extract::<f64>()?)
         } else {
             let (date, principal): (Bound<'_, PyAny>, f64) = item.extract().map_err(|_| {
@@ -142,12 +142,18 @@ impl PyBond {
         Ok(())
     }
 
+    /// 由债券信息 JSON（与本地缓存的 json 文件同格式）构造债券，返回调用类（含 Python 子类）的实例
+    ///
+    /// 结果只包含 JSON 中的字段：即使该代码已在缓存中也不会被缓存值替换，也不写入缓存（需要时调用 `save`）。
     #[classmethod]
-    fn from_json(_cls: &Bound<'_, PyType>, str: &str) -> PyResult<Self> {
+    fn from_json<'py>(cls: &Bound<'py, PyType>, str: &str) -> PyResult<Bound<'py, PyAny>> {
         use crate::bond::export::serde_json;
-        let bond: CachedBond =
+        let bond: Bond =
             serde_json::from_str(str).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(Self(bond))
+        bond.validate_amortization()?;
+        let obj = cls.call1(("",))?;
+        obj.downcast::<Self>()?.borrow_mut().0 = CachedBond::detached(bond);
+        Ok(obj)
     }
 
     fn __repr__(&self) -> String {

@@ -81,6 +81,15 @@ impl CachedBond {
         Ok(Self(Bond::read(bond_code, path, false)?))
     }
 
+    /// Wraps `bond` as-is, without reading or writing the cache.
+    ///
+    /// For bonds built from user-supplied fields (e.g. `Bond.from_json`): the
+    /// result must hold exactly those fields even if the code is already cached,
+    /// and must not leak into the cache unless the caller saves it.
+    pub fn detached(bond: Bond) -> Self {
+        Self(Arc::new(bond))
+    }
+
     pub fn into_raw(self) -> *const Bond {
         Arc::into_raw(self.0)
     }

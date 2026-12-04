@@ -635,7 +635,12 @@ where
     } else {
         None
     };
-    let coupon_paid = symbol.as_ref().map(|bond| bond.get_coupon()).unwrap_or(0.);
+    // 利随本清券没有期间付息：利息全部计入应计利息，到期一次支付
+    let one_time = symbol.as_ref().is_some_and(|bond| bond.is_one_time());
+    let coupon_paid = match &symbol {
+        Some(bond) if !one_time => bond.get_coupon(),
+        _ => 0.,
+    };
     // 分期还本券: 每期利息随剩余本金变化, 还本日还有本金现金流; 子弹券不走这些分支
     let amortizing = symbol.as_ref().is_some_and(|bond| bond.is_amortizing());
     let mut amortizing_payments = AmortizingPayments::default();
@@ -747,7 +752,7 @@ where
                             bond.calc_accrued_interest(settle_time, Some(cp_dates))?;
                         last_cp_date = bond.mkt.find_workday(cp_dates.0, 0);
                         // 当天初始仓位会产生的票息
-                        if settle_time == last_cp_date {
+                        if settle_time == last_cp_date && !one_time {
                             if amortizing {
                                 // 当天净价已是还本后的, 全价补回当天支付的利息和本金
                                 let (coupon, principal) =

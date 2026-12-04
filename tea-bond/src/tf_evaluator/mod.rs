@@ -102,20 +102,20 @@ mod tests {
             .calc_all()
             .unwrap();
         assert!(evaluator.is_deliverable().unwrap());
-        assert_approx_eq(evaluator.accrued_interest, 0.6381593406593407);
-        assert_approx_eq(evaluator.dirty_price, 100.63595079737546);
-        assert_approx_eq(evaluator.clean_price, 99.99779145671612);
-        assert_approx_eq(evaluator.duration, 8.489724142586876);
+        assert_approx_eq(evaluator.accrued_interest, 0.6416850828729281);
+        assert_approx_eq(evaluator.dirty_price, 100.63947554800342);
+        assert_approx_eq(evaluator.clean_price, 99.99779046513049);
+        assert_approx_eq(evaluator.duration, 8.488421036353376);
         assert_approx_eq(evaluator.cf, 0.9725);
-        assert_approx_eq(evaluator.basis_spread, -2.6009585432838946);
-        assert_approx_eq(evaluator.carry, 0.04402820079777488);
-        assert_approx_eq(evaluator.net_basis_spread, -2.6449867440816694);
-        assert_approx_eq(evaluator.f_b_spread, 2.754997002624549);
+        assert_approx_eq(evaluator.basis_spread, -2.600959534869517);
+        assert_approx_eq(evaluator.carry, 0.040498605500624243);
+        assert_approx_eq(evaluator.net_basis_spread, -2.6414581403701414);
+        assert_approx_eq(evaluator.f_b_spread, 2.7514722519965886);
         assert_approx_eq(evaluator.deliver_accrued_interest, 0.7921978);
-        assert_approx_eq(evaluator.deliver_cost, 100.63595079737546);
+        assert_approx_eq(evaluator.deliver_cost, 100.63947554800342);
         assert_approx_eq(evaluator.future_dirty_price, 103.3909478);
-        assert_approx_eq(evaluator.irr, 0.4758187440261421);
-        assert_approx_eq(evaluator.future_ytm, 0.023684304298184574);
+        assert_approx_eq(evaluator.irr, 0.47519333670070263);
+        assert_approx_eq(evaluator.future_ytm, 0.023684606758837896);
     }
 
     #[test]
@@ -135,20 +135,20 @@ mod tests {
             .calc_all()
             .unwrap();
         assert!(evaluator.is_deliverable().unwrap());
-        assert_approx_eq(evaluator.accrued_interest, 0.6381593406593407);
-        assert_approx_eq(evaluator.dirty_price, 100.63595079737546);
-        assert_approx_eq(evaluator.clean_price, 99.99779145671612);
-        assert_approx_eq(evaluator.duration, 8.489724142586876);
+        assert_approx_eq(evaluator.accrued_interest, 0.6416850828729281);
+        assert_approx_eq(evaluator.dirty_price, 100.63947554800342);
+        assert_approx_eq(evaluator.clean_price, 99.99779046513049);
+        assert_approx_eq(evaluator.duration, 8.488421036353376);
         assert_approx_eq(evaluator.cf, 0.9731);
-        assert_approx_eq(evaluator.basis_spread, -0.795906543283877);
-        assert_approx_eq(evaluator.carry, 0.24924742988075288);
-        assert_approx_eq(evaluator.net_basis_spread, -1.0451539731646298);
-        assert_approx_eq(evaluator.f_b_spread, 1.666877602624524);
+        assert_approx_eq(evaluator.basis_spread, -0.7959075348694995);
+        assert_approx_eq(evaluator.carry, 0.2456998535269741);
+        assert_approx_eq(evaluator.net_basis_spread, -1.0416073883964736);
+        assert_approx_eq(evaluator.f_b_spread, 1.6633528519965637);
         assert_approx_eq(evaluator.deliver_accrued_interest, 0.1741304);
-        assert_approx_eq(evaluator.deliver_cost, 99.30095079737546);
+        assert_approx_eq(evaluator.deliver_cost, 99.30447554800342);
         assert_approx_eq(evaluator.future_dirty_price, 100.96782839999999);
-        assert_approx_eq(evaluator.irr, 0.050940117037820136);
-        assert_approx_eq(evaluator.future_ytm, 0.025745910924140546);
+        assert_approx_eq(evaluator.irr, 0.050830614838650416);
+        assert_approx_eq(evaluator.future_ytm, 0.025745910924314473);
     }
 
     #[test]
@@ -168,20 +168,20 @@ mod tests {
             .calc_all()
             .unwrap();
         assert!(evaluator.is_deliverable().unwrap());
-        assert_approx_eq(evaluator.accrued_interest, 1.1002747252747254);
-        assert_approx_eq(evaluator.dirty_price, 104.6157328976577);
-        assert_approx_eq(evaluator.clean_price, 103.51545817238296);
-        assert_approx_eq(evaluator.duration, 8.3609292167684);
+        assert_approx_eq(evaluator.accrued_interest, 1.0989779005524862);
+        assert_approx_eq(evaluator.dirty_price, 104.61459099048156);
+        assert_approx_eq(evaluator.clean_price, 103.51561308992908);
+        assert_approx_eq(evaluator.duration, 8.361409491803663);
         assert_approx_eq(evaluator.cf, 0.9743);
-        assert_approx_eq(evaluator.basis_spread, 1.4624046723829593);
-        assert_approx_eq(evaluator.carry, 0.45174629893566354);
-        assert_approx_eq(evaluator.net_basis_spread, 1.0106583734472958);
-        assert_approx_eq(evaluator.f_b_spread, 0.26958580234230567);
+        assert_approx_eq(evaluator.basis_spread, 1.4625595899290715);
+        assert_approx_eq(evaluator.carry, 0.45305727079283553);
+        assert_approx_eq(evaluator.net_basis_spread, 1.009502319136236);
+        assert_approx_eq(evaluator.f_b_spread, 0.2707277095184395);
         assert_approx_eq(evaluator.deliver_accrued_interest, 0.1622652);
-        assert_approx_eq(evaluator.deliver_cost, 101.94573289765769);
+        assert_approx_eq(evaluator.deliver_cost, 101.94459099048156);
         assert_approx_eq(evaluator.future_dirty_price, 102.2153187);
-        assert_approx_eq(evaluator.irr, 0.00400090103229304);
-        assert_approx_eq(evaluator.future_ytm, 0.024131859300099628);
+        assert_approx_eq(evaluator.irr, 0.004017892383180317);
+        assert_approx_eq(evaluator.future_ytm, 0.02413185929999263);
     }
 
     /// 覆盖 0/1/2 次期间付息的几种场景

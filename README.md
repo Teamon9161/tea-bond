@@ -110,7 +110,7 @@ bond.cash_flows(d)             # [(支付日, 利息, 本金), ...]
   跳过还本日的稀疏记录也按这一口径结转。同一计息期的现金流会缓存复用。
 - 批量路径自动生效：`pybond.pl.Bonds` / `pybond.pd.Bonds` 的 `clean_price`、`duration` 等不用改，另有 `Bonds.wal(date)`。
 - 批量导入：`pybond.update_info(df)` 支持可选列 `amortization`（json 字符串或 `List[Struct{date, principal}]`）；
-  `Bond.from_json` 也认 `amortization` 字段。直接手改 `bonds_info/*.json` 后要调
+  `Bond.from_json` 也认 `amortization` 字段（结果只含传入的字段，不读也不写缓存，需要时调 `save`）。直接手改 `bonds_info/*.json` 后要调
   `pybond.pybond.reload_bond_json(code)`，否则本地缓存里的旧数据优先。
 - **还本计划自动补全，一般不用手动设置**。`amortization` 有三态：`None` 未知、`[]` 子弹券、计划列表。
   读取债券（`Bond(code)`、`pl.Bonds` / `pd.Bonds` 等批量接口）时，未知的会自动补全：
@@ -245,6 +245,7 @@ println!("持有收益: {:.6}", result.carry.unwrap());
 - **应计利息**: 基于不同计息规则的应计利息
 - **净价/全价**: 债券净价和全价的相互转换
 - **分期还本**: 按还本计划生成现金流，计算价格、久期、加权平均剩余期限(WAL)
+- **估值口径**: 对齐中债估值实测口径（末期单利、零息、利随本清、银行间兑付日历等），详见 [doc/valuation.md](doc/valuation.md)
 
 ### 期现套利指标
 - **基差(Basis)**: `债券净价 - 期货价格 × 转换因子`

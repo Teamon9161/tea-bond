@@ -24,6 +24,9 @@ class Bond:
     @overload
     def download(code: list[str | int], path: str | Path | None = None, source: str | None = None, save: bool = True) -> list[Bond]: ...
 
+    @classmethod
+    def from_json(cls, data: str) -> Bond:
+        """Build a bond from bond-info JSON (same fields as the cached json files)."""
     def copy(self) -> Bond: ...
     @property
     def code(self) -> str:

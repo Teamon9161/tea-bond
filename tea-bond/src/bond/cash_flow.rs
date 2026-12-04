@@ -1,12 +1,12 @@
 //! 现金流生成：子弹券与分期还本券共用同一套逻辑
 //!
-//! 口径约定（详见 `.memory/decisions.md`）：
+//! 口径约定：
 //! - 还本计划 [`Amortization::principal`] 是“每 100 元**原始**面值在该日偿还的本金”，
 //!   计划必须完整（含已经偿还的部分和到期日的最后一笔），合计为 100。
 //! - 定价输出（全价、净价、应计利息、现金流金额）都按“每 100 元原始面值”计，与中债估值一致：
 //!   已还过本金的券，全价约等于剩余本金而不是 100。
 //! - 有还本计划时，剩余本金完全由计划推出，`par_value`（Wind `latestpar`，下载当天的剩余面值）不参与定价；
-//!   没有还本计划时，按子弹券处理，本金 = `par_value`；多期保留原有运算，末期单利按 SSE 兑付日折现。
+//!   没有还本计划时，按子弹券处理，本金 = `par_value`。折现口径见 `pricing.rs`。
 
 use super::Bond;
 use super::enums::{BondDayCount, CouponType};
@@ -26,7 +26,10 @@ const ZERO_PRINCIPAL: f64 = 1e-9;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Amortization {
     /// 还本日（名义日期，与付息日对齐；节假日顺延后的实际兑付日也可以，会吸附到最近的付息日）
-    #[serde(deserialize_with = "deserialize_date", serialize_with = "serialize_date")]
+    #[serde(
+        deserialize_with = "deserialize_date",
+        serialize_with = "serialize_date"
+    )]
     pub date: NaiveDate,
     /// 每 100 元原始面值在该日偿还的本金
     pub principal: f64,
@@ -71,8 +74,12 @@ pub(crate) struct CashFlowSchedule {
 /// 分期还本券才生成逐期现金流。
 #[derive(Debug, Clone)]
 pub(crate) enum PricingFlows {
-    /// `n` 期等额利息 `coupon`，最后一期偿还 `principal`（`n` 可能为 0，见 `pricing_schedule`）
-    Bullet { n: usize, coupon: f64, principal: f64 },
+    /// `n` 期等额利息 `coupon`，最后一期偿还 `principal`（估值日已到名义到期日时 `n` 为 0，仍按最后一期定价）
+    Bullet {
+        n: usize,
+        coupon: f64,
+        principal: f64,
+    },
     Amortizing(Vec<CashFlow>),
 }
 
@@ -89,7 +96,9 @@ impl PricingFlows {
     #[inline]
     pub fn first_amount(&self) -> f64 {
         match self {
-            Self::Bullet { coupon, principal, .. } => principal + coupon,
+            Self::Bullet {
+                coupon, principal, ..
+            } => principal + coupon,
             Self::Amortizing(flows) => flows[0].principal + flows[0].coupon,
         }
     }
@@ -97,7 +106,11 @@ impl PricingFlows {
     /// 多期现金流按付息周期复利折现, 第 i 期的折现指数为 w + i (w = 距下一付息日天数 / 当期天数)
     pub fn pv_compound(&self, ytm: f64, inst_freq: f64, w: f64) -> f64 {
         match self {
-            Self::Bullet { n, coupon, principal } => {
+            Self::Bullet {
+                n,
+                coupon,
+                principal,
+            } => {
                 let coupon_cf = (0..*n).fold(0., |acc, i| {
                     let discount_factor = (1. + ytm / inst_freq).powf(w + i as f64);
                     acc + coupon / discount_factor
@@ -124,22 +137,12 @@ impl PricingFlows {
         }
     }
 
-    /// 麦考利久期: 多期时间权重与复利折现指数一致；先累加利息，再累加本金。
-    /// w 是距下一付息日的剩余周期比例，i 从 0 开始；时间为 (w+i)/f。
-    /// 对 CF/(1+y/f)^(w+i) 求导后，修正久期恰为此久期除以 (1+y/f)。
-    /// 用 remain_days/365 替代 w/f 会破坏导数一致性，尤其是闰年和半年付息券。
-    pub fn macaulay_duration(&self, ytm: f64, inst_freq: f64, remain_days: f64, ty: f64) -> f64 {
-        let w = remain_days / ty;
-        let multiple_periods = self.len() > 1;
+    /// 多期现金流的麦考利久期：第 i 期（i 从 0 开始）的时间为 (w+i)/f，与复利折现指数一致，
+    /// 所以修正久期恰为此久期除以 (1+y/f)。先累加利息，再累加本金（与 `pv_compound` 顺序一致）。
+    pub fn macaulay_duration(&self, ytm: f64, inst_freq: f64, w: f64) -> f64 {
         let discounted = |i: f64, amount: f64| {
             let discount_factor = (1. + ytm / inst_freq).powf(w + i);
-            let time = if multiple_periods {
-                (w + i) / inst_freq
-            } else {
-                // 末期单利由 Bond 处理；这里保留 n=0 等历史边界的时间口径。
-                remain_days / 365. + i / inst_freq
-            };
-            (amount / discount_factor, time)
+            (amount / discount_factor, (w + i) / inst_freq)
         };
         let (mut p, mut pt) = (0., 0.);
         let mut add = |(cf, t): (f64, f64)| {
@@ -147,9 +150,12 @@ impl PricingFlows {
             pt += cf * t;
         };
         match self {
-            Self::Bullet { n, coupon, principal } => {
+            Self::Bullet {
+                n,
+                coupon,
+                principal,
+            } => {
                 (0..*n).for_each(|i| add(discounted(i as f64, *coupon)));
-                // n = 0(付息日推算越过到期日的边界情况)时指数为 -1, 保持原有结果不变
                 add(discounted(*n as f64 - 1., *principal));
             }
             Self::Amortizing(flows) => {
@@ -339,7 +345,7 @@ impl Bond {
         })
     }
 
-    /// 定价用的现金流：子弹券直接给出期数与金额（不生成日期），分期还本券走 [`Self::cash_flow_schedule`]
+    /// 附息券定价用的现金流：子弹券直接给出期数与金额（不生成日期），分期还本券走 [`Self::cash_flow_schedule`]
     pub(crate) fn pricing_schedule(
         &self,
         date: NaiveDate,
@@ -354,17 +360,6 @@ impl Bond {
                 flows: PricingFlows::Amortizing(sch.flows),
             });
         }
-        if self.is_zero_coupon() {
-            return Ok(PricingSchedule {
-                pre_cp_date: self.carry_date,
-                next_cp_date: self.maturity_date,
-                flows: PricingFlows::Bullet {
-                    n: 1,
-                    coupon: 0.,
-                    principal: self.par_value,
-                },
-            });
-        }
         let (pre_cp_date, next_cp_date) = match cp_dates {
             Some(cp_dates) => cp_dates,
             None => self.get_nearest_cp_date(date)?,
@@ -376,7 +371,6 @@ impl Bond {
         Ok(PricingSchedule {
             pre_cp_date,
             next_cp_date,
-            // 不对 n 取 max(1): n = 0 时与引入还本计划前一样走单期分支, 久期按原公式
             flows: PricingFlows::Bullet {
                 n: n.max(0) as usize,
                 coupon: self.get_coupon(),
@@ -409,7 +403,9 @@ impl Bond {
         let mut repay = vec![0.; dates.len()];
         let mut k = 0;
         for a in future {
-            while k + 1 < dates.len() && 2 * (a.date - dates[k]).num_days() > (dates[k + 1] - dates[k]).num_days() {
+            while k + 1 < dates.len()
+                && 2 * (a.date - dates[k]).num_days() > (dates[k + 1] - dates[k]).num_days()
+            {
                 k += 1;
             }
             repay[k] += a.principal;
@@ -418,7 +414,11 @@ impl Bond {
         let mut flows = Vec::with_capacity(dates.len());
         for (i, &date) in dates.iter().enumerate() {
             let coupon = self.cp_rate * outstanding / self.inst_freq as f64;
-            let principal = if i == last { outstanding } else { repay[i].min(outstanding) };
+            let principal = if i == last {
+                outstanding
+            } else {
+                repay[i].min(outstanding)
+            };
             outstanding -= principal;
             flows.push(CashFlow {
                 date,
@@ -449,7 +449,7 @@ impl Bond {
             self.validate_amortization()?;
             return Ok(vec![CashFlow {
                 date: self.maturity_date,
-                coupon: self.cp_rate * self.par_value * self.one_time_interest_years()?,
+                coupon: self.cp_rate * self.par_value * self.interest_years(self.maturity_date)?,
                 principal: self.par_value,
             }]);
         }
@@ -459,17 +459,16 @@ impl Bond {
         Ok(self.cash_flow_schedule(date, None, None)?.flows)
     }
 
-    /// 一次还本付息券的计息期限。Act/Act 按起息日周年分段，不用天数 / 365 向下取整，
-    /// 避免闰年把整年误算成一年多；不足整年的部分按该计息年度实际天数折算。
-    fn one_time_interest_years(&self) -> Result<f64> {
+    /// 起息日至 `end` 的计息年数（利随本清券的应计利息与到期利息共用，`end` 不晚于起息日时为 0）
+    ///
+    /// Act/Act 按起息日周年分段：整年数 K + 不足一年的天数 / 该计息年度天数（中债 `K×C + C/TY×t`，t 与 TY 均不计 2 月 29 日），
+    /// 不用天数 / 365 向下取整，避免闰年把整年误算成一年多。固定日基准按天数折算。
+    pub(crate) fn interest_years(&self, end: NaiveDate) -> Result<f64> {
         use crate::day_counter::{DayCountRule, THIRTY};
-        use chrono::Months;
-        let (start, end) = (self.carry_date, self.maturity_date);
-        ensure!(
-            end > start,
-            "Bond {}: maturity must follow carry date",
-            self.bond_code()
-        );
+        let start = self.carry_date;
+        if end <= start {
+            return Ok(0.);
+        }
         let days = (end - start).num_days() as f64;
         Ok(match self.day_count {
             BondDayCount::Act365 | BondDayCount::Act365F => days / 365.,
@@ -477,24 +476,32 @@ impl Bond {
             BondDayCount::Thirty365 => THIRTY.count_days(start, end) as f64 / 365.,
             BondDayCount::Thirty360 => THIRTY.count_days(start, end) as f64 / 360.,
             BondDayCount::ActAct => {
-                let mut years = (end.year() - start.year()) as u32;
-                if start + Months::new(years * 12) > end {
-                    years -= 1;
-                }
-                let pre = start + Months::new(years * 12);
-                if pre == end {
-                    years as f64
-                } else {
-                    let next = start + Months::new((years + 1) * 12);
-                    years as f64 + (end - pre).num_days() as f64 / (next - pre).num_days() as f64
-                }
+                // 中债：不足一年部分与计息年度天数都不计 2 月 29 日
+                use super::pricing::days_excluding_leap;
+                let (pre, next) = self.carry_year(end);
+                (pre.year() - start.year()) as f64
+                    + days_excluding_leap(pre, end) as f64 / days_excluding_leap(pre, next) as f64
             }
             _ => bail!(
-                "Bond {}: unsupported day count for one-time cash flow: {:?}",
+                "Bond {}: unsupported day count for one-time interest: {:?}",
                 self.bond_code(),
                 self.day_count
             ),
         })
+    }
+
+    /// `date` 所在的计息年度 `[起息日 + k 年, 起息日 + k+1 年)`（起息日前按第一个计息年度）
+    pub(crate) fn carry_year(&self, date: NaiveDate) -> (NaiveDate, NaiveDate) {
+        use chrono::Months;
+        let start = self.carry_date;
+        let mut years = (date.year() - start.year()).max(0) as u32;
+        if years > 0 && start + Months::new(years * 12) > date {
+            years -= 1;
+        }
+        (
+            start + Months::new(years * 12),
+            start + Months::new((years + 1) * 12),
+        )
     }
 
     /// 加权平均剩余期限（Weighted Average Life，按本金加权，单位：年）
@@ -557,15 +564,13 @@ mod tests {
 
     /// 独立实现的银行间定价公式：多期复利，只剩一期单利
     fn reference_dirty(bond: &Bond, ytm: f64, date: NaiveDate) -> f64 {
-        use crate::day_counter::{ACTUAL, DayCountRule};
+        use crate::bond::pricing::days_excluding_leap;
         let flows = bond.cash_flows(date).unwrap();
         let (pre, next) = bond.get_nearest_cp_date(date).unwrap();
-        let w = ACTUAL.count_days(date, next) as f64 / ACTUAL.count_days(pre, next) as f64;
+        let w = days_excluding_leap(date, next) as f64 / days_excluding_leap(pre, next) as f64;
         let f = bond.inst_freq as f64;
         if flows.len() == 1 {
-            use tea_calendar::{Calendar, china::SSE};
-            let payment = SSE.find_workday(flows[0].date, 0);
-            let t = ACTUAL.count_days(date, payment) as f64 / 365.;
+            let t = bond.payment_years(date, flows[0].date);
             flows[0].amount() / (1. + ytm * t)
         } else {
             flows
@@ -577,12 +582,20 @@ mod tests {
     }
 
     fn all_metrics(bond: &Bond, ytm: f64, date: NaiveDate) -> [u64; 7] {
-        let dirty = bond.calc_dirty_price_with_ytm(ytm, date, None, None).unwrap();
+        let dirty = bond
+            .calc_dirty_price_with_ytm(ytm, date, None, None)
+            .unwrap();
         [
             dirty.to_bits(),
-            bond.calc_clean_price_with_ytm(ytm, date, None, None).unwrap().to_bits(),
-            bond.calc_ytm_with_price(dirty, date, None, None).unwrap().to_bits(),
-            bond.calc_macaulay_duration(ytm, date, None, None).unwrap().to_bits(),
+            bond.calc_clean_price_with_ytm(ytm, date, None, None)
+                .unwrap()
+                .to_bits(),
+            bond.calc_ytm_with_price(dirty, date, None, None)
+                .unwrap()
+                .to_bits(),
+            bond.calc_macaulay_duration(ytm, date, None, None)
+                .unwrap()
+                .to_bits(),
             bond.calc_duration(ytm, date, None, None).unwrap().to_bits(),
             bond.calc_accrued_interest(date, None).unwrap().to_bits(),
             bond.wal(date).unwrap().to_bits(),
@@ -592,7 +605,11 @@ mod tests {
     #[test]
     fn single_repayment_at_maturity_equals_bullet() {
         for (freq, mkt) in [(1, Market::IB), (2, Market::IB), (2, Market::SSE)] {
-            let bullet = Bond { inst_freq: freq, mkt, ..bullet() };
+            let bullet = Bond {
+                inst_freq: freq,
+                mkt,
+                ..bullet()
+            };
             let single = Bond {
                 amortization: Some(vec![Amortization::new(bullet.maturity_date, 100.)]),
                 ..bullet.clone()
@@ -606,7 +623,10 @@ mod tests {
                         "freq {freq}, {mkt:?}, {date}, ytm {ytm}"
                     );
                 }
-                assert_eq!(bullet.cash_flows(date).unwrap(), single.cash_flows(date).unwrap());
+                assert_eq!(
+                    bullet.cash_flows(date).unwrap(),
+                    single.cash_flows(date).unwrap()
+                );
                 date = date + chrono::Days::new(23);
             }
         }
@@ -614,7 +634,10 @@ mod tests {
 
     #[test]
     fn bullet_wal_is_remain_year() {
-        let bond = Bond { inst_freq: 2, ..bullet() };
+        let bond = Bond {
+            inst_freq: 2,
+            ..bullet()
+        };
         let date = d(2023, 2, 7);
         assert_eq!(bond.wal(date).unwrap(), bond.remain_year(date));
     }
@@ -694,9 +717,10 @@ mod tests {
             maturity_date: d(2024, 8, 29),
             ..bond.clone()
         };
+        // Feb 29 never accrues (CNBD), even as the carry date: 181 of 364 days
         assert_eq!(
             stub.cash_flows(stub.carry_date).unwrap()[0].coupon,
-            3. * 182. / 365.
+            3. * 181. / 364.
         );
         for (day_count, denominator) in
             [(BondDayCount::Act360, 360.), (BondDayCount::Act365F, 365.)]
@@ -745,20 +769,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_public_cash_flows_do_not_change_bullet_pricing_boundary() {
+    fn maturity_date_prices_the_final_flow_despite_empty_public_cash_flows() {
         let bond = bullet();
         let date = bond.maturity_date;
         assert!(bond.cash_flows(date).unwrap().is_empty());
         let schedule = bond.pricing_schedule(date, None, None).unwrap();
         assert_eq!(schedule.flows.len(), 0);
         assert_eq!(schedule.flows.first_amount(), 103.);
-        let next = d(2031, 6, 15);
-        let expected = 103. / (1. + 0.025 * (next - date).num_days() as f64 / 365.);
+        let t = bond.payment_years(date, date);
         assert_eq!(
             bond.calc_dirty_price_with_ytm(0.025, date, None, None)
-                .unwrap()
-                .to_bits(),
-            expected.to_bits()
+                .unwrap(),
+            103. / (1. + 0.025 * t)
         );
     }
 
@@ -799,21 +821,32 @@ mod tests {
         let bullet = bullet();
         for date in [d(2021, 1, 4), d(2024, 3, 1), d(2026, 11, 30), d(2029, 7, 1)] {
             for ytm in [0.015, 0.03, 0.045] {
-                let dirty = bond.calc_dirty_price_with_ytm(ytm, date, None, None).unwrap();
+                let dirty = bond
+                    .calc_dirty_price_with_ytm(ytm, date, None, None)
+                    .unwrap();
                 assert!((dirty - reference_dirty(&bond, ytm, date)).abs() < 1e-10);
                 let back = bond.calc_ytm_with_price(dirty, date, None, None).unwrap();
                 assert!((back - ytm).abs() < 1e-8, "{date} {ytm} {back}");
-                let clean = bond.calc_clean_price_with_ytm(ytm, date, None, None).unwrap();
+                let clean = bond
+                    .calc_clean_price_with_ytm(ytm, date, None, None)
+                    .unwrap();
                 let ai = bond.calc_accrued_interest(date, None).unwrap();
                 assert!((dirty - clean - ai).abs() < 1e-12);
                 // 数值久期
                 let h = 1e-6;
-                let up = bond.calc_dirty_price_with_ytm(ytm + h, date, None, None).unwrap();
-                let dn = bond.calc_dirty_price_with_ytm(ytm - h, date, None, None).unwrap();
+                let up = bond
+                    .calc_dirty_price_with_ytm(ytm + h, date, None, None)
+                    .unwrap();
+                let dn = bond
+                    .calc_dirty_price_with_ytm(ytm - h, date, None, None)
+                    .unwrap();
                 let numeric = -(up - dn) / (2. * h) / dirty;
                 let duration = bond.calc_duration(ytm, date, None, None).unwrap();
                 // 单利和复利的修正久期均与价格对收益率的数值导数一致。
-                assert!((duration - numeric).abs() < 1e-8, "{date} {duration} {numeric}");
+                assert!(
+                    (duration - numeric).abs() < 1e-8,
+                    "{date} {duration} {numeric}"
+                );
                 if date < d(2026, 6, 15) {
                     assert!(duration < bullet.calc_duration(ytm, date, None, None).unwrap());
                 }
@@ -837,7 +870,8 @@ mod tests {
         assert!((ai_before - 0.03 * 80. * 364. / 365.).abs() < 1e-12);
         assert_eq!(bond.calc_accrued_interest(on, None).unwrap(), 0.);
         let ai_after = bond.calc_accrued_interest(after, None).unwrap();
-        assert!((ai_after - 0.03 * 60. / 366.).abs() < 1e-12);
+        // 计息期含 2028-02-29，银行间应计利息不计 2 月 29 日：TS = 365
+        assert!((ai_after - 0.03 * 60. / 365.).abs() < 1e-12);
 
         // 还本日当天的现金流已支付
         let flows_before = bond.cash_flows(before).unwrap();
@@ -848,13 +882,19 @@ mod tests {
         assert_eq!(bond.cash_flows(after).unwrap(), flows_on);
 
         // 全价跨过还本日: 前一天 ≈ 当天全价 + 当天支付的本息(差一天的折现)
-        let p_before = bond.calc_dirty_price_with_ytm(ytm, before, None, None).unwrap();
+        let p_before = bond
+            .calc_dirty_price_with_ytm(ytm, before, None, None)
+            .unwrap();
         let p_on = bond.calc_dirty_price_with_ytm(ytm, on, None, None).unwrap();
-        let p_after = bond.calc_dirty_price_with_ytm(ytm, after, None, None).unwrap();
+        let p_after = bond
+            .calc_dirty_price_with_ytm(ytm, after, None, None)
+            .unwrap();
         assert!((p_before - (p_on + 22.4)).abs() < 0.01, "{p_before} {p_on}");
         assert!((p_after - p_on).abs() < 0.01);
         // 净价连续
-        let c_before = bond.calc_clean_price_with_ytm(ytm, before, None, None).unwrap();
+        let c_before = bond
+            .calc_clean_price_with_ytm(ytm, before, None, None)
+            .unwrap();
         let c_on = bond.calc_clean_price_with_ytm(ytm, on, None, None).unwrap();
         assert!((c_before - 20. - c_on).abs() < 0.01, "{c_before} {c_on}");
     }
@@ -864,18 +904,28 @@ mod tests {
         // 已还 40%: 在付息日、收益率等于票面利率时, 全价 = 剩余本金
         let bond = equal_amortizing();
         let date = d(2027, 6, 15);
-        let dirty = bond.calc_dirty_price_with_ytm(0.03, date, None, None).unwrap();
+        let dirty = bond
+            .calc_dirty_price_with_ytm(0.03, date, None, None)
+            .unwrap();
         assert!((dirty - 60.).abs() < 1e-10, "{dirty}");
         // 已还过本金后的计算不依赖 par_value(Wind latestpar)
-        let with_latest_par = Bond { par_value: 60., ..bond.clone() };
+        let with_latest_par = Bond {
+            par_value: 60.,
+            ..bond.clone()
+        };
         let date = d(2027, 12, 3);
         assert_eq!(
             all_metrics(&bond, 0.021, date),
             all_metrics(&with_latest_par, 0.021, date)
         );
         // 半年付息同理
-        let semi = Bond { inst_freq: 2, ..equal_amortizing() };
-        let dirty = semi.calc_dirty_price_with_ytm(0.03, d(2028, 12, 15), None, None).unwrap();
+        let semi = Bond {
+            inst_freq: 2,
+            ..equal_amortizing()
+        };
+        let dirty = semi
+            .calc_dirty_price_with_ytm(0.03, d(2028, 12, 15), None, None)
+            .unwrap();
         assert!((dirty - 40.).abs() < 1e-10, "{dirty}");
     }
 
@@ -887,7 +937,9 @@ mod tests {
         assert_eq!(flows.len(), 1);
         assert!((flows[0].amount() - 20.6).abs() < 1e-12);
         let ytm = 0.02;
-        let dirty = bond.calc_dirty_price_with_ytm(ytm, date, None, None).unwrap();
+        let dirty = bond
+            .calc_dirty_price_with_ytm(ytm, date, None, None)
+            .unwrap();
         // 2030-06-15 is Saturday: the last payment discounts to Monday.
         let days = (d(2030, 6, 17) - date).num_days() as f64;
         assert!((dirty - 20.6 / (1. + ytm * days / 365.)).abs() < 1e-12);
@@ -924,7 +976,10 @@ mod tests {
             ..bullet()
         };
         for date in [d(2024, 3, 1), d(2027, 6, 15), d(2027, 6, 16)] {
-            assert_eq!(nominal.cash_flows(date).unwrap(), adjusted.cash_flows(date).unwrap());
+            assert_eq!(
+                nominal.cash_flows(date).unwrap(),
+                adjusted.cash_flows(date).unwrap()
+            );
         }
     }
 
@@ -934,7 +989,10 @@ mod tests {
             amortization: Some(vec![Amortization::new(d(2030, 6, 15), 80.)]),
             ..bullet()
         };
-        assert!(bond.calc_dirty_price_with_ytm(0.02, d(2024, 1, 1), None, None).is_err());
+        assert!(
+            bond.calc_dirty_price_with_ytm(0.02, d(2024, 1, 1), None, None)
+                .is_err()
+        );
         let bond = Bond {
             amortization: Some(vec![
                 Amortization::new(d(2019, 6, 15), 20.),
