@@ -154,6 +154,10 @@ def calc_bond_trade_pnl(
         QtyFee: 每⼿需要⽀付的费⽤
         PercentFee: 按照成交⾦额百分⽐⽀付的费⽤
         费⽤⽀持相加, 例如 QtyFee(120) + TradeFee(20)
+
+    分期还本券(Bond 带还本计划): 价格按每 100 元原始面值计, 还本日净价会下一个台阶。
+        每期利息按期初剩余本金计入 coupon_paid; 收回的本金计入 principal_paid(子弹券恒为 0),
+        同时从成本价 pos_price 中扣除, 因此 pnl / 已实现 / 浮动盈亏都不会把还本当成亏损。
     """
     assert clean_close is not None
     if fee is None:
@@ -189,6 +193,7 @@ def calc_bond_trade_pnl(
                 "fee": 0,
                 "avg_capital_spread": 0,
                 "capital": 0,
+                "principal_paid": 0,
             }
         )
     kwargs = {"bond_info_path": bond_info_path}

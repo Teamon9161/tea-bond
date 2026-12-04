@@ -78,6 +78,43 @@ print(f"净价: {clean_price:.6f}")
 print(f"全价: {dirty_price:.6f}")
 ```
 
+#### 分期还本券
+
+地方债（尤其专项债）常见“存续期第 X～Y 年每年偿还 Z% 本金”。给 `Bond` 设置还本计划后，
+全价、净价、应计利息、YTM、久期、现金流都按计划计算；没有还本计划的券仍按子弹券处理，结果与以前逐位一致。
+
+```python
+from datetime import date
+from pybond import Bond
+
+bond = Bond("2671117.IB")  # 26湖北债73：第 11～20 年每年偿还 10%
+# principal 是每 100 元**原始**面值偿还的本金；计划要完整（含已还部分和到期日那笔），合计 100
+bond.amortization = [(date(y, 9, 8), 10.0) for y in range(2037, 2047)]
+bond.save()  # 写回 json 和本地缓存
+
+d = date(2026, 12, 3)
+bond.clean_price(0.02127, d)   # 101.1993，中债 101.1988
+bond.duration(0.02127, d)      # 12.780，中债 12.7826
+bond.wal(d)                    # 加权平均剩余期限 15.26 年（子弹券等于 remain_year）
+bond.remain_principal(d)       # 剩余本金（每 100 元原始面值）
+bond.cash_flows(d)             # [(支付日, 利息, 本金), ...]
+```
+
+- 报价口径与中债一致：价格按**每 100 元原始面值**计，已还过一部分本金的券，全价约等于剩余本金
+  （剩余本金 40 的券全价约 41，不是约 100）。
+- 每期利息 = 票面利率 × 该期期初剩余本金 / 年付息次数；应计利息也按当期期初剩余本金计算。
+- 有还本计划时剩余本金由计划推出，`par_value`（Wind `latestpar`）不参与定价。
+- 批量路径自动生效：`pybond.pl.Bonds` / `pybond.pd.Bonds` 的 `clean_price`、`duration` 等不用改，另有 `Bonds.wal(date)`。
+- 批量导入：`pybond.update_info(df)` 支持可选列 `amortization`（json 字符串或 `List[Struct{date, principal}]`）；
+  `Bond.from_json` 也认 `amortization` 字段。直接手改 `bonds_info/*.json` 后要调
+  `pybond.pybond.reload_bond_json(code)`，否则本地缓存里的旧数据优先。
+- **还本计划自动补全，一般不用手动设置**。`amortization` 有三态：`None` 未知、`[]` 子弹券、计划列表。
+  读取债券（`Bond(code)`、`pl.Bonds` / `pd.Bonds` 等批量接口）时，未知的会自动补全：
+  国债、政策性金融债和非附息券直接记为子弹券；其余用 Wind 的 `prepaymethod` 筛选，
+  有提前还本条款的再从 `wset cashflow` 取还本计划，结果写入本地缓存，以后不再查。
+  批量接口一次批量查询；Wind 不可用时按子弹券计算，整个进程只警告一次。
+  旧版缓存迁移来的、Wind SQL 导入的券都会这样自动补全，不需要重新下载。
+
 #### 期现套利分析
 
 ```python
@@ -181,6 +218,7 @@ println!("持有收益: {:.6}", result.carry.unwrap());
 - **久期**: 修正久期和麦考利久期
 - **应计利息**: 基于不同计息规则的应计利息
 - **净价/全价**: 债券净价和全价的相互转换
+- **分期还本**: 按还本计划生成现金流，计算价格、久期、加权平均剩余期限(WAL)
 
 ### 期现套利指标
 - **基差(Basis)**: `债券净价 - 期货价格 × 转换因子`
@@ -237,9 +275,13 @@ pub struct Bond {
     pub carry_date: NaiveDate,
     pub maturity_date: NaiveDate,
     pub day_count: BondDayCount,
+    /// 还本计划(每 100 元原始面值偿还的本金), None 为子弹券
+    pub amortization: Option<Vec<Amortization>>,
     // ...
 }
 ```
+
+`bond.cash_flows(date)` 生成估值日之后的现金流，子弹券和分期还本券共用这一个函数，所有定价指标都基于它。
 
 #### Future
 期货合约信息

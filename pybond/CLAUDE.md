@@ -13,7 +13,8 @@ PyO3 crate that exposes `tea-bond` pricing, futures, calendars, persistence, and
 ## Conventions
 
 - Keep Rust-facing Python APIs aligned with `pybond/pybond/pybond.pyi` and the wrapper modules under `pybond/pybond/`.
-- Build this package from the repository root with `cd pybond && maturin develop --release`.
+- Build this package from the repository root with `cd pybond && maturin develop --release`. If it fails with os error 32, a running Python (Jupyter kernel, uvicorn) has `pybond/pybond/pybond.pyd` loaded: rename/move the loaded `.pyd` aside (Windows allows renaming a loaded DLL) and rerun instead of killing the user's processes.
+- Amortization (`Bond.amortization`, `cash_flows`, `wal`, `remain_principal`) is computed in `tea-bond`; vectorized paths (`pl.Bonds`, `pd.Bonds`, ctypes `ffi`) pick it up automatically. New FFI functions are additive only — existing `bond-ffi` C signatures are used by Excel's xl_bond and must not change.
 
 <!-- zr:files -->
 - `.gitignore` —  (~175 tok)

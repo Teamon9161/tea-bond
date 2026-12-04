@@ -85,6 +85,39 @@ class Bond:
     def issue_price(self) -> float | None:
         """发行价"""
 
+    @property
+    def amortization(self) -> list[tuple[date, float]] | None:
+        """
+        还本计划: 分期还本券为 [(还本日, 每 100 元原始面值偿还的本金), ...], 子弹券为 [], 未知为 None
+
+        计划需完整(含已偿还部分), 合计 100。有还本计划时 par_value 不参与定价。
+        通过 Bond(code) / 批量接口读取时, 未知的会自动补全: 国债、政策性金融债直接记为子弹券,
+        其余从 Wind 查询(wss prepaymethod + wset cashflow)并写入本地缓存; Wind 不可用时按子弹券计算并警告一次。
+        设置时接受 None(未知), [](子弹券), [(date, principal), ...] 或 [{"date": ..., "principal": ...}, ...],
+        date 可以是 datetime.date 或 "YYYY-MM-DD"。
+        """
+
+    @amortization.setter
+    def amortization(
+        self, schedule: list[tuple[date | str, float]] | list[dict] | None
+    ) -> None: ...
+    @property
+    def is_amortizing(self) -> bool:
+        """是否为分期还本券(带还本计划)"""
+
+    def cash_flows(self, date: date | str) -> list[tuple[date, float, float]]:
+        """
+        估值日之后的未来现金流 [(支付日, 利息, 本金), ...], 每 100 元原始面值
+
+        估值日当天支付的现金流不包含在内。每期利息 = 票面利率 × 期初剩余本金 / 年付息次数。
+        """
+
+    def wal(self, date: date | str) -> float:
+        """加权平均剩余期限(年, 按本金加权); 子弹券等于 remain_year"""
+
+    def remain_principal(self, date: date | str) -> float:
+        """估值日剩余本金(每 100 元原始面值); 子弹券返回 par_value"""
+
     def is_zero_coupon(self) -> bool:
         """是否为零息债券"""
 

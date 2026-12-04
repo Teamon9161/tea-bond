@@ -40,7 +40,19 @@ impl Bond {
         base_dir.join(format!("{code}.json"))
     }
 
+    /// 读取债券（本地缓存 → json → 可选 Wind 下载）
+    ///
+    /// 还本计划未知的券会在这里自动补全（见 `bond/resolve.rs`），计算时不用再关心分期还本条款。
     pub fn read(code: impl AsRef<str>, path: Option<&Path>, download: bool) -> Result<Arc<Self>> {
+        super::resolve::resolve_one(Self::read_raw(code, path, download)?)
+    }
+
+    /// 读取债券，不补全还本计划
+    pub(crate) fn read_raw(
+        code: impl AsRef<str>,
+        path: Option<&Path>,
+        download: bool,
+    ) -> Result<Arc<Self>> {
         let code = code.as_ref();
         let code: Cow<'_, str> = if !code.contains('.') {
             format!("{code}.IB").into()
@@ -52,8 +64,9 @@ impl Bond {
             use duck::DUCKDB_TABLE_PATH;
             if let Ok(con) = duckdb::Connection::open(DUCKDB_TABLE_PATH.as_str()) {
                 if let Ok(bond) = Bond::read_duckdb(&con, None, code.as_ref()) {
+                    // duckdb 表里没有还本计划: save_disk 会保留缓存里已确定的计划, 再从缓存读回
                     bond.save_disk(false)?; // save to cache
-                    return Ok(Arc::new(bond));
+                    return Bond::read_disk(&code);
                 }
             }
         }

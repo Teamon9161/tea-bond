@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use itertools::izip;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use pyo3_polars::PyDataFrame;
-use tea_bond::{Bond, WindSqlRow};
+use tea_bond::{Amortization, Bond, WindSqlRow};
 use tevec::export::polars::prelude::*;
 
 macro_rules! auto_cast {
@@ -76,6 +76,20 @@ pub fn update_info_from_wind_sql_df(df: PyDataFrame) -> PyResult<()> {
         .and_then(|c| c.cast(&DataType::Float64).ok())
         .map(|c| c.f64().unwrap().into_iter().collect())
         .unwrap_or_else(|| vec![None; height]);
+    // 还本计划是可选列: json 字符串 `[{"date": "2037-09-08", "principal": 10.0}, ...]`,
+    // `[]` 为子弹券, 空值为未知(读取时自动从 Wind 补全; 已缓存的计划不会被覆盖)。
+    // Python 侧 update_info 会把 List[Struct] 列转成这种字符串
+    let amortization: Vec<Option<String>> = df
+        .column("amortization")
+        .or_else(|_| df.column("AMORTIZATION"))
+        .ok()
+        .map(|c| {
+            c.cast(&DataType::String)
+                .map(|c| c.str().unwrap().into_iter().map(|s| s.map(str::to_owned)).collect())
+        })
+        .transpose()
+        .map_err(|e| PyValueError::new_err(format!("amortization column: {e}")))?
+        .unwrap_or_else(|| vec![None; height]);
     let b_coupon = auto_cast!(Int32(col("b_info_coupon")));
     let b_interesttype = auto_cast!(Int32(col("b_info_interesttype")));
     let b_couponrate = auto_cast!(Float64(col("b_info_couponrate")));
@@ -99,6 +113,7 @@ pub fn update_info_from_wind_sql_df(df: PyDataFrame) -> PyResult<()> {
         b_referyield.f64().unwrap(),
         b_issueprice.f64().unwrap(),
         b_curpar.iter().copied(),
+        amortization.iter(),
     );
 
     for (
@@ -117,6 +132,7 @@ pub fn update_info_from_wind_sql_df(df: PyDataFrame) -> PyResult<()> {
             refer_yield,
             issue_price,
             cur_par,
+            amortization,
         ),
     ) in iter.enumerate()
     {
@@ -154,9 +170,19 @@ pub fn update_info_from_wind_sql_df(df: PyDataFrame) -> PyResult<()> {
             b_info_issueprice: issue_price,
         };
 
-        let bond: Bond = row
+        let mut bond: Bond = row
             .try_into()
             .map_err(|e: anyhow::Error| PyValueError::new_err(e.to_string()))?;
+        if let Some(json) = amortization.as_deref().filter(|s| !s.trim().is_empty()) {
+            let schedule: Vec<Amortization> = tea_bond::export::serde_json::from_str(json)
+                .map_err(|e| {
+                    PyValueError::new_err(format!("Bond {}: invalid amortization json: {e}", bond.bond_code()))
+                })?;
+            // 空列表 = 确认是子弹券; 空值(None) = 未知, 读取时自动从 Wind 补全
+            bond.amortization = Some(schedule);
+            bond.validate_amortization()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        }
         // 最后一行 flush_all=true
         bond.save_disk(idx + 1 == height)
             .map_err(|e: anyhow::Error| PyValueError::new_err(e.to_string()))?;

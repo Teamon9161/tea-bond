@@ -4,8 +4,8 @@
 //! 发行价（`issue_issueprice`）也只有这条路径能拿到。
 
 use crate::SmallStr;
-use crate::bond::{Bond, BondDayCount, CouponType, InterestType, Market};
-use anyhow::{Result, anyhow, bail};
+use crate::bond::{Amortization, Bond, BondDayCount, CouponType, InterestType, Market};
+use anyhow::{Result, anyhow, bail, ensure};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::mpsc::{Sender, channel};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use wind_rs::{Data, Wind};
 
 const WIND_FIELDS: &str = "sec_name,carrydate,maturitydate,interesttype,couponrate,\
-     actualbenchmark,coupon,interestfrequency,latestpar,issue_issueprice";
+     actualbenchmark,coupon,interestfrequency,latestpar,issue_issueprice,prepaymethod";
 
 /// 单次 wss 请求的代码数上限
 const WSS_CHUNK: usize = 1000;
@@ -230,6 +230,47 @@ fn round(f: f64, precision: i32) -> f64 {
     (f * factor).round() / factor
 }
 
+/// 是否带提前还本（分期还本）条款：wss `prepaymethod` 有值（如“减面额”）即是，子弹券为空
+fn has_prepayment_clause(data: &Data, code: &str) -> bool {
+    data.at(0, code, "prepaymethod")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// 从 Wind 现金流数据集取一只券的还本计划
+///
+/// `wset("cashflow", "windcode=...")` 给出完整生命周期的现金流（含已支付部分，与估值日无关），
+/// `accrued_principal_per_cny100par` 是每 100 元原始面值在该日偿还的本金，日期为名义付息日。
+/// 只取本金这一列：利息由 `Bond::cash_flows` 按还本计划自己算（已逐期核对与 Wind 一致）。
+/// 只在到期日一次还清的（条款是发行人选择权等）返回空计划，即子弹券。
+fn fetch_amortization(wind: &Wind, code: &str, maturity: Option<chrono::NaiveDate>) -> Result<Vec<Amortization>> {
+    let data = wind.wset("cashflow", format!("windcode={code}"))?;
+    let (rows, fields) = (data.codes().len(), data.fields().len());
+    ensure!(rows > 0 && fields > 0, "Wind returns no cash flow for bond {code}");
+    let col = |name: &str| {
+        data.field_index(name)
+            .ok_or_else(|| anyhow!("Wind cash flow of {code} has no field {name}"))
+    };
+    let (date_col, principal_col) = (col("cash_flows_date")?, col("accrued_principal_per_cny100par")?);
+    let mut schedule = Vec::new();
+    for row in 0..rows {
+        let principal = data.get(0, row, principal_col).and_then(|v| v.as_f64()).unwrap_or(0.);
+        if principal == 0. {
+            continue;
+        }
+        let date = data.get(0, row, date_col).and_then(|v| {
+            v.as_date()
+                .or_else(|| v.as_str().and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()))
+        });
+        let date = date.ok_or_else(|| anyhow!("Invalid cash flow date of bond {code} in row {row}"))?;
+        schedule.push(Amortization::new(date, principal));
+    }
+    if schedule.len() == 1 && Some(schedule[0].date) == maturity {
+        schedule.clear();
+    }
+    Ok(schedule)
+}
+
 fn parse_bond(data: &Data, code: &str) -> Result<Bond> {
     // Wind 对查不到的代码不报错，整行返回空值
     let get = |field: &str| data.at(0, code, field).filter(|v| !v.is_empty());
@@ -297,6 +338,8 @@ fn parse_bond(data: &Data, code: &str) -> Result<Bond> {
             .ok_or_else(|| anyhow!("Invalid maturity date for bond {}", code))?,
         day_count,
         issue_price: get("issue_issueprice").and_then(|v| v.as_f64()),
+        // 有提前还本条款的先留空(未知)，由 wind_download_batch 再查 wset 补上
+        amortization: (!has_prepayment_clause(data, code)).then(Vec::new),
     })
 }
 
@@ -338,6 +381,105 @@ impl Bond {
                 bonds[i] = Some(bond);
             }
         }
+        // 带提前还本条款的券(一般只占少数)再逐只取还本计划; 取不到时保持未知, 不影响下载本身
+        let pending: Vec<(usize, String, chrono::NaiveDate)> = bonds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| match b {
+                Some(Ok(b)) if b.amortization.is_none() => {
+                    Some((i, codes[i].to_string(), b.maturity_date))
+                }
+                _ => None,
+            })
+            .collect();
+        if !pending.is_empty() {
+            let request: Vec<(String, Option<chrono::NaiveDate>)> =
+                pending.iter().map(|(_, c, m)| (c.clone(), Some(*m))).collect();
+            match with_wind(move |wind| Ok(fetch_amortization_many(wind, &request))) {
+                Ok(schedules) => {
+                    for ((i, code, _), schedule) in pending.iter().zip(schedules) {
+                        if let Some(Ok(bond)) = &mut bonds[*i] {
+                            set_amortization(bond, code, schedule);
+                        }
+                    }
+                }
+                // 基础信息已经取到, 还本计划保持未知, 下次读取时会再补
+                Err(e) => eprintln!("Warning: failed to load amortization schedules from Wind: {e:#}"),
+            }
+        }
         Ok(bonds.into_iter().map(Option::unwrap).collect())
+    }
+
+    /// 查询一批债券的还本计划，结果与 `codes`(Wind 代码) 一一对应：
+    /// `Some(vec![])` 为子弹券，`Some(计划)` 为分期还本券，`None` 为 Wind 查不到该券。
+    ///
+    /// 先用一次 wss 取 `prepaymethod` 筛出带提前还本条款的券（按 [`WSS_CHUNK`] 分批），
+    /// 只对这些券逐只查 wset 现金流。Wind 连接 / wss 请求失败时返回 `Err`。
+    pub(crate) fn wind_amortization_batch(codes: &[String]) -> Result<Vec<Option<Vec<Amortization>>>> {
+        let mut out: Vec<Option<Vec<Amortization>>> = vec![None; codes.len()];
+        let mut pending: Vec<usize> = Vec::new();
+        for (chunk_idx, chunk) in codes.chunks(WSS_CHUNK).enumerate() {
+            let request: Vec<String> = chunk.to_vec();
+            let data = with_wind(move |wind| {
+                Ok(wind.wss(request, "sec_name,maturitydate,prepaymethod", ())?)
+            })?;
+            for (j, code) in chunk.iter().enumerate() {
+                let i = chunk_idx * WSS_CHUNK + j;
+                // Wind 查不到的代码整行为空: 保持未知
+                if data.at(0, code, "sec_name").is_none_or(|v| v.is_empty()) {
+                    continue;
+                }
+                if has_prepayment_clause(&data, code) {
+                    pending.push(i);
+                } else {
+                    out[i] = Some(Vec::new());
+                }
+            }
+            if !pending.is_empty() {
+                let request: Vec<(String, Option<chrono::NaiveDate>)> = pending
+                    .iter()
+                    .map(|&i| {
+                        let maturity = data
+                            .at(0, &codes[i], "maturitydate")
+                            .and_then(|v| v.as_date());
+                        (codes[i].clone(), maturity)
+                    })
+                    .collect();
+                let schedules = with_wind(move |wind| Ok(fetch_amortization_many(wind, &request)))?;
+                for (&i, schedule) in pending.iter().zip(schedules) {
+                    out[i] = schedule.ok();
+                }
+                pending.clear();
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 在 Wind 会话线程上逐只取还本计划（wset 不支持一次查多只）
+fn fetch_amortization_many(
+    wind: &Wind,
+    request: &[(String, Option<chrono::NaiveDate>)],
+) -> Vec<Result<Vec<Amortization>>> {
+    request
+        .iter()
+        .map(|(code, maturity)| fetch_amortization(wind, code, *maturity))
+        .collect()
+}
+
+/// 校验后写入还本计划；取不到或校验不过时保持未知（按子弹券计算）并提示
+fn set_amortization(bond: &mut Bond, code: &str, schedule: Result<Vec<Amortization>>) {
+    let result = schedule.and_then(|schedule| {
+        let mut candidate = bond.clone();
+        candidate.amortization = Some(schedule);
+        candidate.validate_amortization()?;
+        Ok(candidate.amortization)
+    });
+    match result {
+        Ok(schedule) => bond.amortization = schedule,
+        Err(e) => eprintln!(
+            "Warning: Bond {code} has a prepayment clause but its amortization schedule \
+             could not be loaded from Wind ({e:#}); it is priced as a bullet bond for now"
+        ),
     }
 }

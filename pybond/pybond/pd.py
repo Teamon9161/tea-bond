@@ -421,6 +421,11 @@ class Bonds:
             "remain_year"
         ].to_pandas()
 
+    def wal(self, date: str | pd.Series):
+        """加权平均剩余期限(按本金), 子弹券等于 remain_year"""
+        df = pl.DataFrame({"bond": self.bond, "date": date})
+        return df.select(wal=PlBonds("bond").wal("date"))["wal"].to_pandas()
+
     def carry_date(self):
         df = pl.DataFrame({"bond": self.bond})
         return df.select(carry_date=PlBonds("bond").carry_date())[

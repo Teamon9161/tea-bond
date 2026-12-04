@@ -124,6 +124,8 @@ impl TryFrom<WindSqlRow> for Bond {
             maturity_date: row.b_info_maturitydate,
             issue_price: row.b_info_issueprice,
             day_count: BondDayCount::default(),
+            // TODO(amortization): Wind SQL 的还本计划表尚未接入, 见 download/wind.rs 的说明
+            amortization: None,
         })
     }
 }

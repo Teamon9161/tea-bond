@@ -6,6 +6,21 @@ mod wind;
 use super::Bond;
 use anyhow::{Result, bail};
 
+/// 向 Wind 查询一批债券的还本计划，结果与 `bonds` 一一对应（含义见 `wind_amortization_batch`）
+#[cfg(all(feature = "wind", any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn wind_amortization(bonds: &[&Bond]) -> Result<Vec<Option<Vec<super::Amortization>>>> {
+    let codes: Vec<String> = bonds
+        .iter()
+        .map(|b| format!("{}.{}", b.code(), wind::market_suffix(b.mkt)))
+        .collect();
+    Bond::wind_amortization_batch(&codes)
+}
+
+#[cfg(not(all(feature = "wind", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn wind_amortization(_bonds: &[&Bond]) -> Result<Vec<Option<Vec<super::Amortization>>>> {
+    bail!("Wind is not available on this platform")
+}
+
 impl Bond {
     pub async fn download(code: &str) -> Result<Bond> {
         println!("Download bond: {code}");
@@ -40,6 +55,7 @@ impl Bond {
         let mut seen: HashSet<String> = HashSet::new();
         let mut missing: Vec<(String, super::Market)> = Vec::new();
         let mut bad_format: Vec<String> = Vec::new();
+        let mut cached: Vec<std::sync::Arc<Bond>> = Vec::new();
 
         for code in codes {
             if code.is_empty() {
@@ -50,7 +66,8 @@ impl Bond {
             if !seen.insert(normalized.clone()) {
                 continue;
             }
-            if Self::read(&normalized, None, false).is_ok() {
+            if let Ok(bond) = Self::read_raw(&normalized, None, false) {
+                cached.push(bond);
                 continue;
             }
             match market_str.parse::<super::Market>() {
@@ -62,6 +79,8 @@ impl Bond {
         if !bad_format.is_empty() {
             bail!("Cannot resolve market for bond code(s): {}", bad_format.join(", "));
         }
+        // 已缓存但还本计划未知的券, 一次批量补全(不逐只查 Wind)
+        super::resolve::resolve_cached_amortization(&cached)?;
         if missing.is_empty() {
             return Ok(());
         }

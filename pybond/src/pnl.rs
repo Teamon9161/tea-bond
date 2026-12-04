@@ -74,6 +74,10 @@ pub fn pnl_report_vec_to_series(reports: &[PnlReport]) -> Series {
         .iter()
         .map(|t| t.avg_capital_spread.to_opt())
         .collect_trusted_vec1();
+    let principal_paid: Float64Chunked = reports
+        .iter()
+        .map(|t| t.principal_paid.to_opt())
+        .collect_trusted_vec1();
     let res: StructChunked = StructChunked::from_series(
         "pnl_report".into(),
         pos.len(),
@@ -93,6 +97,9 @@ pub fn pnl_report_vec_to_series(reports: &[PnlReport]) -> Series {
             avg_capital_spread
                 .into_series()
                 .with_name("avg_capital_spread".into()),
+            principal_paid
+                .into_series()
+                .with_name("principal_paid".into()),
         ]
         .iter(),
     )
@@ -113,6 +120,7 @@ fn get_pnl_output_type(_input_fields: &[Field]) -> PolarsResult<Field> {
         Field::new("fee".into(), DataType::Float64),
         Field::new("capital".into(), DataType::Float64),
         Field::new("avg_capital_spread".into(), DataType::Float64),
+        Field::new("principal_paid".into(), DataType::Float64),
     ]);
     Ok(Field::new("pnl_report".into(), dtype))
 }
@@ -272,6 +280,12 @@ fn calc_bond_trade_pnl(inputs: &[Series], kwargs: PyBondTradePnlOpt) -> PolarsRe
         },
         // added in 0.4.15 version, should be optional
         capital: if let Ok(s) = state.field_by_name("capital") {
+            s.cast(&DataType::Float64)?.f64()?.first().unwrap_or(0.)
+        } else {
+            0.
+        },
+        // 分期还本券收回的本金, 新增字段, 旧的 begin_state 没有
+        principal_paid: if let Ok(s) = state.field_by_name("principal_paid") {
             s.cast(&DataType::Float64)?.f64()?.first().unwrap_or(0.)
         } else {
             0.

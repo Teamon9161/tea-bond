@@ -293,6 +293,16 @@ class TfEvaluators:
         return self._call_plugin("bonds_remain_year")
 
     @property
+    def wal(self):
+        """
+        Weighted average life by principal (加权平均剩余期限, 年).
+
+        Equals remain_year for bullet bonds; amortizing bonds use their
+        principal repayment schedule.
+        """
+        return self._call_plugin("bonds_wal")
+
+    @property
     def carry_date(self):
         return self._call_plugin("bonds_carry_date")
 
@@ -372,6 +382,15 @@ class Bonds:
         Calculate remain year for the bond (剩余期限).
         """
         return self._evaluator(date=date).remain_year
+
+    def wal(self, date: IntoExpr = "date"):
+        """
+        Calculate weighted average life by principal (加权平均剩余期限).
+
+        Equals remain_year for bullet bonds. For amortizing bonds it is the
+        principal-weighted average time to each remaining repayment.
+        """
+        return self._evaluator(date=date).wal
 
     def carry_date(self):
         return self._evaluator().carry_date

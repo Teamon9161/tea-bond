@@ -26,17 +26,81 @@ fn coupon_payment_count_between(
     if bond.inst_freq <= 0 {
         return Ok(0);
     }
-    let (mut cp_date, _) = bond.get_nearest_cp_date(from_exclusive)?;
-    let offset = bond.get_cp_offset()?;
-    let mut count = 0;
-    while cp_date <= to_exclusive {
-        let payment_date = bond.mkt.find_workday(cp_date, 0);
-        if payment_date > from_exclusive && payment_date < to_exclusive {
-            count += 1;
-        }
-        cp_date = cp_date + offset;
+    let (pre_cp_date, _) = bond.get_nearest_cp_date(from_exclusive)?;
+    Ok(bond
+        .cp_dates_from(pre_cp_date)?
+        .take_while(|&cp_date| cp_date <= to_exclusive)
+        .filter(|&cp_date| {
+            let payment_date = bond.mkt.find_workday(cp_date, 0);
+            payment_date > from_exclusive && payment_date < to_exclusive
+        })
+        .count())
+}
+
+/// 分期还本券: 在名义付息日 `cp_date` 每单位(每 100 元原始面值)支付的 (利息, 本金)
+///
+/// `cp_date` 不是付息日(如起息日)或券已还清时返回 (0, 0)。
+fn amortizing_payment_on(bond: &Bond, cp_date: NaiveDate) -> Result<(f64, f64)> {
+    if cp_date <= bond.carry_date {
+        return Ok((0., 0.));
     }
-    Ok(count)
+    // 前一天估值时的第一笔未来现金流就是 cp_date 这一期
+    let base = cp_date - chrono::Days::new(1);
+    if bond.remain_principal(base)? <= 0. {
+        return Ok((0., 0.));
+    }
+    Ok(bond
+        .cash_flows(base)?
+        .first()
+        .map(|cf| (cf.coupon, cf.principal))
+        .unwrap_or((0., 0.)))
+}
+
+/// 分期还本券: 实际兑付日(节假日顺延)落在开区间 `(from, to)` 内的每单位 (利息, 本金) 合计
+///
+/// 与 [`coupon_payment_count_between`] 的区间口径一致。
+fn amortizing_payments_between(
+    bond: &Bond,
+    from_exclusive: NaiveDate,
+    to_exclusive: NaiveDate,
+) -> Result<(f64, f64)> {
+    if from_exclusive >= to_exclusive {
+        return Ok((0., 0.));
+    }
+    // 从 from 所在付息区间的期初开始看, 名义付息日在 from 之前、顺延后落在 from 之后的也算上
+    let (pre_cp_date, _) = bond.get_nearest_cp_date(from_exclusive)?;
+    let base = if pre_cp_date > bond.carry_date {
+        pre_cp_date - chrono::Days::new(1)
+    } else {
+        from_exclusive
+    };
+    if bond.remain_principal(base)? <= 0. {
+        return Ok((0., 0.));
+    }
+    let (mut coupon, mut principal) = (0., 0.);
+    for cf in bond.cash_flows(base)? {
+        let payment_date = bond.mkt.find_workday(cf.date, 0);
+        if payment_date >= to_exclusive {
+            break;
+        }
+        if payment_date > from_exclusive {
+            coupon += cf.coupon;
+            principal += cf.principal;
+        }
+    }
+    Ok((coupon, principal))
+}
+
+/// 分期还本券的本金入账: 现金记入 `principal_paid`, 持仓成本价同步扣掉已偿还的本金
+///
+/// 价格按每 100 元原始面值计, 还本后市价会下一个台阶; 成本价同步下调,
+/// 浮动 / 已实现盈亏才不会把收回的本金当成亏损。
+fn receive_principal(state: &mut PnlReport, principal: f64, multiplier: f64) {
+    if principal == 0. || state.pos.abs() <= EPS {
+        return;
+    }
+    state.principal_paid += principal * multiplier * state.pos;
+    state.pos_price -= principal;
 }
 
 #[cfg(test)]
@@ -152,6 +216,89 @@ mod tests {
         NaiveDate::from_ymd_opt(y, m, day)
     }
 
+    /// 第 6～10 年每年 6/15 还 20% 的分期还本券, 年付息 3%
+    const AMORT_JSON: &str = r#"{"bond_code":"PNLAMORT.IB","mkt":"IB","abbr":"am","par_value":100.0,
+        "cp_type":"Coupon_Bear","interest_type":"Fixed","cp_rate":0.03,"inst_freq":1,
+        "carry_date":"2020-06-15","maturity_date":"2030-06-15","day_count":"ActAct",
+        "amortization":[{"date":"2026-06-15","principal":20},{"date":"2027-06-15","principal":20},
+        {"date":"2028-06-15","principal":20},{"date":"2029-06-15","principal":20},
+        {"date":"2030-06-15","principal":20}]}"#;
+
+    /// 持有跨过还本日: 收回的本金记入 principal_paid、成本价同步下调, 盈亏没有 -20 的跳变
+    #[test]
+    fn amortizing_bond_pnl_across_repayment_date() {
+        let code = "PNLAMORT.IB";
+        let dir = fake_bond_dir(code, AMORT_JSON);
+        let bond: Bond = serde_json::from_str(AMORT_JSON).unwrap();
+        assert!(bond.is_amortizing());
+        let ytm = 0.025;
+        let clean = |t: Option<NaiveDate>| {
+            Some(bond.calc_clean_price_with_ytm(ytm, t.unwrap(), None, None).unwrap())
+        };
+        let days = [d(2027, 6, 14), d(2027, 6, 15), d(2027, 6, 16), d(2027, 6, 17)];
+        let qty = vec![Some(1.), Some(0.), Some(0.), Some(-1.)];
+        let price: Vec<Option<f64>> = days.iter().map(|&t| clean(t)).collect();
+        // 还本当天净价已是还本后的, 下了约 20 的台阶
+        assert!(price[0].unwrap() - price[1].unwrap() > 19.);
+        let run = |idx: &[usize]| {
+            let pick = |v: &[Option<f64>]| idx.iter().map(|&i| v[i]).collect::<Vec<_>>();
+            let time: Vec<Option<NaiveDate>> = idx.iter().map(|&i| days[i]).collect();
+            calc_bond_trade_pnl(
+                Some(code),
+                &time,
+                &pick(&qty),
+                &pick(&price),
+                &pick(&price),
+                None,
+                None,
+                &opt_with(dir.clone(), 1.),
+            )
+            .unwrap()
+        };
+        let reports = run(&[0, 1, 2, 3]);
+        let dirty0 = price[0].unwrap() + bond.calc_accrued_interest(days[0].unwrap(), None).unwrap();
+        for r in &reports {
+            // 收益率不变, 盈亏只是几天的票息累积
+            assert!(r.pnl.abs() < 0.05, "{r:?}");
+        }
+        // 次日入账: 利息按期初剩余本金 80, 本金 20
+        assert!((reports[2].coupon_paid - 2.4).abs() < 1e-12, "{:?}", reports[2]);
+        assert!((reports[2].principal_paid - 20.).abs() < 1e-12, "{:?}", reports[2]);
+        assert!((reports[2].pos_price - (dirty0 - 20.)).abs() < 1e-12);
+        // 与子弹券口径一致: 利息记在 coupon_paid、不冲成本价, 所以浮亏里含这一期利息; 本金不在其中
+        let r = reports[2];
+        assert!((r.unrealized_pnl + r.coupon_paid).abs() < 0.05, "{r:?}");
+        // 平仓: 已实现盈亏不会把收回的本金算成亏损
+        let r = reports[3];
+        assert!((r.realized_pnl + r.coupon_paid).abs() < 0.05, "{r:?}");
+        assert!((r.realized_pnl + r.coupon_paid - r.pnl).abs() < 1e-9, "{r:?}");
+
+        // 跳过还本日那一行, 结果一样
+        let gap = run(&[0, 2, 3]);
+        assert!((gap[1].pnl - reports[2].pnl).abs() < 1e-9, "{:?} {:?}", gap[1], reports[2]);
+        assert_eq!(gap[1].principal_paid, reports[2].principal_paid);
+        assert!((gap[2].realized_pnl - reports[3].realized_pnl).abs() < 1e-9);
+
+        // 还本当天买入: 成交价含当天的本息, 次日照样入账, 不多不少
+        let qty_on = vec![Some(0.), Some(1.), Some(0.), Some(0.)];
+        let time: Vec<Option<NaiveDate>> = days.to_vec();
+        let on = calc_bond_trade_pnl(
+            Some(code),
+            &time,
+            &qty_on,
+            &price,
+            &price,
+            None,
+            None,
+            &opt_with(dir.clone(), 1.),
+        )
+        .unwrap();
+        for r in &on {
+            assert!(r.pnl.abs() < 0.05, "{r:?}");
+        }
+        assert!((on[2].principal_paid - 20.).abs() < 1e-12);
+    }
+
     #[test]
     fn capital_accrues_on_zero_coupon_bonds() {
         let code = "PNLCAPZC.IB";
@@ -160,7 +307,7 @@ mod tests {
             r#"{"bond_code":"PNLCAPZC.IB","mkt":"IB","abbr":"zc","par_value":100.0,
                 "cp_type":"ZeroCoupon","interest_type":"Zero","cp_rate":0.0,"base_rate":null,
                 "rate_spread":null,"inst_freq":0,"carry_date":"2025-09-25",
-                "maturity_date":"2025-12-25","day_count":"ActAct"}"#,
+                "maturity_date":"2025-12-25","day_count":"ActAct","amortization":[]}"#,
         );
         // 1000 万面额 (qty 1000 × 乘数 100) 按 99.5 买入, 2% 融资持有 31 天
         let time = vec![d(2025, 10, 1), d(2025, 11, 1)];
@@ -194,7 +341,7 @@ mod tests {
             r#"{"bond_code":"PNLCAPCB.IB","mkt":"IB","abbr":"cb","par_value":100.0,
                 "cp_type":"CouponBear","interest_type":"Fixed","cp_rate":0.0165,"base_rate":null,
                 "rate_spread":null,"inst_freq":1,"carry_date":"2025-06-18",
-                "maturity_date":"2035-06-18","day_count":"ActAct"}"#,
+                "maturity_date":"2035-06-18","day_count":"ActAct","amortization":[]}"#,
         );
         // 净价 105 买入, FR007 1.5% + 20bp, 持有 10 天 (不跨付息日)
         let time = vec![d(2026, 3, 2), d(2026, 3, 12)];
@@ -231,7 +378,7 @@ mod tests {
             r#"{"bond_code":"PNLCAPCB.IB","mkt":"IB","abbr":"cb","par_value":100.0,
                 "cp_type":"CouponBear","interest_type":"Fixed","cp_rate":0.0165,"base_rate":null,
                 "rate_spread":null,"inst_freq":1,"carry_date":"2025-06-18",
-                "maturity_date":"2035-06-18","day_count":"ActAct"}"#,
+                "maturity_date":"2035-06-18","day_count":"ActAct","amortization":[]}"#,
         );
         // 同一天三笔: 买 500 (+20bp, 不带利率) / 买 500 (带 1.5%) / 卖 200; 十天后一行估值
         let time = vec![d(2026, 3, 2), d(2026, 3, 2), d(2026, 3, 2), d(2026, 3, 12)];
@@ -303,6 +450,9 @@ pub struct PnlReport {
     pub avg_capital_spread: f64, // 平均资金加点
     #[serde(default)]
     pub capital: f64, // 累计资金
+    /// 累计收回的本金(分期还本券的还本现金流; 子弹券恒为 0)
+    #[serde(default)]
+    pub principal_paid: f64,
 }
 
 #[derive(Deserialize)]
@@ -350,6 +500,12 @@ where
         None
     };
     let coupon_paid = symbol.as_ref().map(|bond| bond.get_coupon()).unwrap_or(0.);
+    // 分期还本券: 每期利息随剩余本金变化, 还本日还有本金现金流; 子弹券不走这些分支
+    let amortizing = symbol.as_ref().is_some_and(|bond| bond.is_amortizing());
+    // 付息日当天的每单位利息(子弹券恒为 coupon_paid)
+    let mut day_coupon = coupon_paid;
+    // 还本日当天应收、次日入账的每单位本金
+    let mut next_day_principal: f64 = 0.;
     let capital_rate_vec = match capital_rate_vec {
         Some(v) => Either::Left(
             v.titer()
@@ -409,14 +565,32 @@ where
                         / 365.;
                     if !zero_coupon {
                         if let Some(last_settle_time) = last_settle_time {
-                            let coupon_count =
-                                coupon_payment_count_between(bond, last_settle_time, settle_time)?;
-                            state.coupon_paid +=
-                                coupon_count as f64 * coupon_paid * multiplier * state.pos;
+                            if amortizing {
+                                let (coupon, principal) = amortizing_payments_between(
+                                    bond,
+                                    last_settle_time,
+                                    settle_time,
+                                )?;
+                                state.coupon_paid += coupon * multiplier * state.pos;
+                                receive_principal(&mut state, principal, multiplier);
+                            } else {
+                                let coupon_count = coupon_payment_count_between(
+                                    bond,
+                                    last_settle_time,
+                                    settle_time,
+                                )?;
+                                state.coupon_paid +=
+                                    coupon_count as f64 * coupon_paid * multiplier * state.pos;
+                            }
                         }
                         if next_day_coupon != 0. {
                             state.coupon_paid += next_day_coupon;
                             next_day_coupon = 0.;
+                        }
+                        if next_day_principal != 0. {
+                            // 持仓是还本日收盘时的仓位(当天的成交价含本金, 与利息同口径)
+                            receive_principal(&mut state, next_day_principal, multiplier);
+                            next_day_principal = 0.;
                         }
                         // 新的一天重新计算相关信息
                         let cp_dates = bond.get_nearest_cp_date(settle_time)?;
@@ -425,9 +599,19 @@ where
                         last_cp_date = bond.mkt.find_workday(cp_dates.0, 0);
                         // 当天初始仓位会产生的票息
                         if settle_time == last_cp_date {
-                            // 调节应计利息
-                            accrued_interest = coupon_paid;
-                            next_day_coupon += coupon_paid * multiplier * state.pos;
+                            if amortizing {
+                                // 当天净价已是还本后的, 全价补回当天支付的利息和本金
+                                let (coupon, principal) =
+                                    amortizing_payment_on(bond, cp_dates.0)?;
+                                day_coupon = coupon;
+                                accrued_interest = coupon + principal;
+                                next_day_coupon += coupon * multiplier * state.pos;
+                                next_day_principal = principal;
+                            } else {
+                                // 调节应计利息
+                                accrued_interest = coupon_paid;
+                                next_day_coupon += coupon_paid * multiplier * state.pos;
+                            }
                         }
                     }
                     last_settle_time = Some(settle_time);
@@ -438,7 +622,7 @@ where
                 }
                 // === 交易当天付息调整
                 if !zero_coupon && (settle_time == Some(last_cp_date)) & (qty != 0.) {
-                    next_day_coupon += coupon_paid * multiplier * qty;
+                    next_day_coupon += day_coupon * multiplier * qty;
                 }
                 (
                     clean_price.map(|v| v.f64() + accrued_interest),
@@ -498,9 +682,14 @@ where
             state.avg_price = state.pos_price;
             if let Some(close) = close {
                 let close = close.f64();
-                state.pnl =
-                    state.pos * close * multiplier + state.coupon_paid - state.amt - state.fee
-                        + state.capital;
+                let value = state.pos * close * multiplier + state.coupon_paid;
+                // 子弹券不加 principal_paid, 保持原有的运算顺序
+                let value = if amortizing {
+                    value + state.principal_paid
+                } else {
+                    value
+                };
+                state.pnl = value - state.amt - state.fee + state.capital;
                 state.unrealized_pnl = state.pos * (close - state.pos_price) * multiplier;
             }
             // println!("PNL Report: {:?}", state);

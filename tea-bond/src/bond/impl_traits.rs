@@ -22,6 +22,7 @@ impl Default for Bond {
             maturity_date: NaiveDate::default(),
             day_count: BondDayCount::default(),
             issue_price: None,
+            amortization: None,
         }
     }
 }

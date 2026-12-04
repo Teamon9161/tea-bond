@@ -24,6 +24,34 @@ impl Deref for PyBond {
     }
 }
 
+/// 从 Python 对象解析还本计划: `[(date, principal), ...]` 或 `[{"date": ..., "principal": ...}, ...]`
+pub(crate) fn extract_amortization(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Amortization>> {
+    use pyo3::types::PyDict;
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let item = item?;
+        let (date, principal) = if let Ok(dict) = item.downcast::<PyDict>() {
+            let date = dict
+                .get_item("date")?
+                .ok_or_else(|| PyValueError::new_err("amortization item needs a `date` key"))?;
+            let principal = dict
+                .get_item("principal")?
+                .ok_or_else(|| PyValueError::new_err("amortization item needs a `principal` key"))?;
+            (extract_date(&date)?, principal.extract::<f64>()?)
+        } else {
+            let (date, principal): (Bound<'_, PyAny>, f64) = item.extract().map_err(|_| {
+                PyValueError::new_err(
+                    "amortization item should be (date, principal) or {\"date\": ..., \"principal\": ...}",
+                )
+            })?;
+            (extract_date(&date)?, principal)
+        };
+        out.push(Amortization::new(date, principal));
+    }
+    out.sort_by_key(|a| a.date);
+    Ok(out)
+}
+
 #[cfg(feature = "download")]
 #[pyfunction]
 pub fn download_bond(code: &str) -> PyResult<PyBond> {
@@ -356,6 +384,69 @@ impl PyBond {
             let bond = &mut *raw;
             bond.issue_price = issue_price;
         }
+    }
+
+    /// 还本计划: 分期还本券为 `[(还本日, 每 100 元原始面值偿还的本金), ...]`, 子弹券为 `[]`, 未知为 None
+    ///
+    /// 计划需完整(含已偿还部分), 合计 100。读取债券时未知的会自动补全(见 tea-bond `bond/resolve.rs`)。
+    #[getter]
+    pub fn amortization(&self) -> Option<Vec<(NaiveDate, f64)>> {
+        self.0
+            .amortization
+            .as_ref()
+            .map(|a| a.iter().map(|a| (a.date, a.principal)).collect())
+    }
+
+    /// 设置还本计划
+    ///
+    /// 接受 None(未知), `[]`(子弹券), `[(date, principal), ...]` 或 `[{"date": ..., "principal": ...}, ...]`,
+    /// date 可以是 `datetime.date` 或 `"YYYY-MM-DD"` 字符串。
+    #[setter]
+    pub fn set_amortization(&mut self, schedule: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let schedule = match schedule {
+            Some(s) if !s.is_none() => Some(extract_amortization(s)?),
+            _ => None,
+        };
+        let mut bond = (*self.0).clone();
+        bond.amortization = schedule;
+        bond.validate_amortization()?;
+        let raw = self.0.as_mut_ptr();
+        unsafe {
+            (*raw).amortization = bond.amortization;
+        }
+        Ok(())
+    }
+
+    /// 是否为分期还本券(带还本计划)
+    #[getter]
+    pub fn is_amortizing(&self) -> bool {
+        self.0.is_amortizing()
+    }
+
+    /// 估值日之后的未来现金流(每 100 元原始面值)
+    ///
+    /// 返回 `[(支付日, 利息, 本金), ...]`, 估值日当天支付的不含在内。
+    /// 子弹券到期一次还本; 分期还本券每期利息按期初剩余本金计算。
+    pub fn cash_flows(&self, date: &Bound<'_, PyAny>) -> PyResult<Vec<(NaiveDate, f64, f64)>> {
+        let date = extract_date(date)?;
+        Ok(self
+            .0
+            .cash_flows(date)?
+            .into_iter()
+            .map(|cf| (cf.date, cf.coupon, cf.principal))
+            .collect())
+    }
+
+    /// 加权平均剩余期限(年, 按本金加权); 子弹券等于 remain_year
+    pub fn wal(&self, date: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let date = extract_date(date)?;
+        Ok(self.0.wal(date)?)
+    }
+
+    /// 估值日的剩余本金(每 100 元原始面值); 子弹券返回 par_value
+    pub fn remain_principal(&self, date: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let date = extract_date(date)?;
+        Ok(self.0.remain_principal(date)?)
     }
 
     /// 是否为零息债券

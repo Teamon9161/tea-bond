@@ -82,8 +82,13 @@ class Bond(_BondRS):
 
             data = json.loads(data)
         bond = Bond()
+        # 还本计划要在起息日 / 到期日之后设置, 设置时会做校验
+        amortization = data.get("amortization")
         for k, v in data.items():
-            setattr(bond, k, v)
+            if k != "amortization":
+                setattr(bond, k, v)
+        if amortization is not None:
+            bond.amortization = amortization
         return bond
 
     @staticmethod
