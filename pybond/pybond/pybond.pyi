@@ -189,16 +189,18 @@ class Future:
     def copy(self) -> Future: ...
     def is_deliverable(
         self,
-        carry_date: date,
-        maturity_date: date,
+        bond: Bond | str,
         delivery_date: date | None = None,
     ) -> bool:
         """
-        判断是否是可交割券
+        判断债券是否为可交割券
+
+        条件: 固定利率附息债券; 发行期限与合约到期月份首日剩余期限(实际天数/365, 按合约套用当时的规则);
+        交割月首日到最后交割日后第 11 个银行间工作日(含)之间不付息。
+        不检查三市场同时上市(定向特别国债不满足)和最后交易日前已上市, 这两条需要债券要素之外的数据。
 
         Args:
-            carry_date: 起息日
-            maturity_date: 到期日
+            bond: Bond 对象或债券代码
             delivery_date: 可以传入已计算过的期货配对缴款日避免重复计算
         """
 
@@ -206,17 +208,18 @@ class Future:
         """
         计算期货合约的最后交易日
 
-        计算国债期货的最后交易日=合约到期月份的第二个星期五
-        根据合约代码, 依据中金所的国债期货合约最后交易日的说, 返回该合约的最后交易日
-        获取年月部分
+        合约到期月份的第二个星期五, 遇法定假日顺延
         """
 
     def deliver_date(self) -> date:
         """
         获取期货合约的配对缴款日
 
-        交割日为3天,其中第2天为缴款日,即最后交易日的第2个交易日,最后交易日一定为周五,所以缴款日一定是一个周二
+        交割日为3天,其中第2天为缴款日,即最后交易日的第2个交易日
         """
+
+    def last_delivery_date(self) -> date:
+        """获取期货合约的最后交割日(最后交易日后第3个交易日)"""
 
     def first_trading_date(self) -> date:
         """

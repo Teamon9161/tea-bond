@@ -6,9 +6,19 @@ pub use future_price::FuturePrice;
 pub use future_type::FutureType;
 
 use crate::SmallStr;
+use crate::bond::{Bond, CouponType, InterestType};
 use anyhow::{Result, anyhow, bail};
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
-use tea_calendar::{Calendar, china::CFFEX};
+use tea_calendar::{
+    Calendar,
+    china::{CFFEX, IB},
+};
+
+/// 付息日暂停转托管的窗口: 最后交割日之后的银行间工作日数(含)
+///
+/// 交割月首日到最后交割日后第 11 个银行间工作日(含)之间付息的国债不可交割。
+/// 用银行间日历(调休补班的周末算工作日)才能与中金所名单逐条吻合, 见 doc/decisions.md。
+const CP_SUSPEND_IB_WORKDAYS: i32 = 11;
 
 const CFFEX_DEFAULT_CP_RATE: f64 = 0.03;
 
@@ -63,28 +73,54 @@ impl Future {
         typ.parse()
     }
 
-    #[inline]
-    /// 判断是否是可交割券
+    /// 判断债券是否为该合约的可交割券
+    ///
+    /// 按中金所可交割国债条件判断(规则与名单校对见 doc/decisions.md):
+    /// - 固定利率附息债券(不含贴现、到期一次还本付息、浮息券);
+    /// - 发行期限与合约到期月份首日剩余期限, 按合约到期年月套用当时的规则;
+    /// - 交割月首日到最后交割日后第 11 个银行间工作日(含)之间没有付息日(付息前暂停转托管)。
+    ///
+    /// 债券要素之外的条件不检查: 三个市场同时上市(定向发行的特别国债不满足)、最后交易日前已上市。
     ///
     /// delivery_date: 可以传入已计算过的期货配对缴款日避免重复计算
-    pub fn is_deliverable(
-        &self,
-        carry_date: NaiveDate,
-        maturity_date: NaiveDate,
-        delivery_date: Option<NaiveDate>,
-    ) -> Result<bool> {
-        Ok(self.future_type()?.is_deliverable(
-            delivery_date.unwrap_or_else(|| self.deliver_date().unwrap()),
-            carry_date,
-            maturity_date,
-        ))
+    pub fn is_deliverable(&self, bond: &Bond, delivery_date: Option<NaiveDate>) -> Result<bool> {
+        if bond.interest_type != InterestType::Fixed
+            || bond.cp_type != CouponType::CouponBear
+            || bond.inst_freq <= 0
+        {
+            return Ok(false);
+        }
+        let (_, yy, mm) = parse_code(&self.code)?;
+        let delivery_date = match delivery_date {
+            Some(d) => d,
+            None => self.deliver_date()?,
+        };
+        if !self.future_type()?.term_eligible(
+            yy * 100 + mm,
+            delivery_date,
+            bond.carry_date,
+            bond.maturity_date,
+        ) {
+            return Ok(false);
+        }
+        let month_first = self.last_trading_date()?.with_day(1).unwrap();
+        if bond.carry_date >= month_first {
+            // 交割月内起息, 首个付息日至少在半年之后
+            return Ok(true);
+        }
+        let suspend_end = IB.find_workday(self.last_delivery_date()?, CP_SUSPEND_IB_WORKDAYS);
+        // 前一付息日可能正好是交割月首日, 从它开始找
+        let (pre_cp, _) = bond.get_nearest_cp_date(month_first)?;
+        let pays_in_window = bond
+            .cp_dates_from(pre_cp)?
+            .take_while(|&d| d <= suspend_end)
+            .any(|d| d >= month_first);
+        Ok(!pays_in_window)
     }
 
     /// 计算期货合约的最后交易日
     ///
-    /// 计算国债期货的最后交易日=合约到期月份的第二个星期五
-    /// 根据合约代码, 依据中金所的国债期货合约最后交易日的说, 返回该合约的最后交易日
-    /// 获取年月部分
+    /// 计算国债期货的最后交易日=合约到期月份的第二个星期五, 遇法定假日顺延(如 TF1606: 2016-06-10 端午 → 06-13)
     pub fn last_trading_date(&self) -> Result<NaiveDate> {
         let yymm = self.code.replace(|c: char| c.is_alphabetic(), "");
         let yyyy = if let Some(yy) = yymm.get(0..2) {
@@ -103,7 +139,7 @@ impl Future {
         for i in 7..14 {
             let date_i = begin_day_of_month + Duration::days(i);
             if let Weekday::Fri = date_i.weekday() {
-                return Ok(date_i);
+                return Ok(CFFEX.find_workday(date_i, 0));
             }
         }
         bail!("No valid trading date found")
@@ -111,12 +147,18 @@ impl Future {
 
     /// 获取期货合约的配对缴款日
     ///
-    /// 交割日为3天,其中第2天为缴款日,即最后交易日的第2个交易日,最后交易日一定为周五,所以缴款日一定是一个周二
+    /// 交割日为3天,其中第2天为缴款日,即最后交易日的第2个交易日
     #[inline]
     pub fn deliver_date(&self) -> Result<NaiveDate> {
         let last_trading_date = self.last_trading_date()?;
         Ok(CFFEX.find_workday(last_trading_date, 2))
         // Ok(last_trading_date + Duration::days(4))
+    }
+
+    /// 获取期货合约的最后交割日(交割期的第 3 天, 即最后交易日后第 3 个交易日)
+    #[inline]
+    pub fn last_delivery_date(&self) -> Result<NaiveDate> {
+        Ok(CFFEX.find_workday(self.last_trading_date()?, 3))
     }
 
     /// 获取期货合约的首个交易日
@@ -324,6 +366,7 @@ pub fn calc_cf(
 #[cfg(test)]
 mod tests {
     use super::{Future, FutureType};
+    use crate::bond::{Bond, CouponType, InterestType};
     use chrono::NaiveDate;
 
     #[test]
@@ -432,6 +475,92 @@ mod tests {
                 Future::new("TF1406")
             ]
         );
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn treasury(code: &str, carry: NaiveDate, maturity: NaiveDate, inst_freq: i32) -> Bond {
+        Bond {
+            bond_code: code.into(),
+            carry_date: carry,
+            maturity_date: maturity,
+            inst_freq,
+            amortization: Some(vec![]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn last_trading_date_rolls_holiday() {
+        // 2016-06-10 第二个周五为端午假期, 顺延到 06-13
+        let f = Future::new("TF1606");
+        assert_eq!(f.last_trading_date().unwrap(), d(2016, 6, 13));
+        assert_eq!(f.last_delivery_date().unwrap(), d(2016, 6, 16));
+        assert_eq!(
+            Future::new("T2412").last_trading_date().unwrap(),
+            d(2024, 12, 13)
+        );
+    }
+
+    fn deliverable(code: &str, bond: &Bond) -> bool {
+        Future::new(code).is_deliverable(bond, None).unwrap()
+    }
+
+    // 以下用例除注明"示意"外均取自中金所可交割券名单(银行间代码)
+    #[test]
+    fn deliverable_remain_year_uses_actual_days() {
+        // 160020.IB: 按月算 TF1806 剩余 5.25 年, 实际 5.2548 年, 不在名单
+        let b = treasury("160020.IB", d(2016, 9, 1), d(2023, 9, 1), 1);
+        assert!(!deliverable("TF1806", &b));
+        // T1703 剩余 6.5068 年, 在名单
+        assert!(deliverable("T1703", &b));
+    }
+
+    #[test]
+    fn deliverable_historical_rules() {
+        // 050004.IB 20 年期: T1809 前不限发行期限, 在 T1509 名单
+        let b = treasury("050004.IB", d(2005, 5, 15), d(2025, 5, 15), 2);
+        assert!(deliverable("T1509", &b));
+        // 示意: 20 年期券剩余 9.7 / 9.45 年, T1809 可交割, T1812 起发行期限不高于 10 年
+        let b = treasury("20Y", d(2008, 5, 15), d(2028, 5, 15), 2);
+        assert!(deliverable("T1809", &b));
+        assert!(!deliverable("T1812", &b));
+        // 示意: TF1312–TF1509 剩余期限 4–7 年, TF1512 起 4–5.25 年(TF1509 剩余 5.75 年, TF1512 剩余 5.5 年)
+        let b = treasury("10Y", d(2011, 6, 1), d(2021, 6, 1), 1);
+        assert!(deliverable("TF1509", &b));
+        assert!(!deliverable("TF1512", &b));
+    }
+
+    #[test]
+    fn deliverable_coupon_window() {
+        // 140029.IB 每年 6/18、12/18 付息: T1706 交割窗口内付息不可交割, T1709 可交割
+        let b = treasury("140029.IB", d(2014, 12, 18), d(2024, 12, 18), 2);
+        assert!(!deliverable("T1706", &b));
+        assert!(deliverable("T1709", &b));
+        // 200009.IB 07-02 付息, 为 TS2106 最后交割日后第 11 个银行间工作日: 不可交割
+        let b = treasury("200009.IB", d(2020, 7, 2), d(2023, 7, 2), 1);
+        assert!(!deliverable("TS2106", &b));
+        // 210005.IB 2024-10-12(周六, 银行间调休补班)付息, 按银行间日历为第 12 个工作日: 可交割
+        // (按交易所日历只有第 11 个, 会被误判)
+        let b = treasury("210005.IB", d(2021, 4, 12), d(2051, 4, 12), 2);
+        assert!(deliverable("TL2409", &b));
+        // 220019.IB 每年 3/1、9/1 付息, 付息日正好是交割月首日: 不可交割
+        let b = treasury("220019.IB", d(2022, 9, 1), d(2032, 9, 1), 2);
+        assert!(!deliverable("T2303", &b));
+        assert!(deliverable("T2306", &b));
+    }
+
+    #[test]
+    fn deliverable_requires_fixed_coupon_bond() {
+        let mut b = treasury("140029.IB", d(2014, 12, 18), d(2024, 12, 18), 2);
+        assert!(deliverable("T1709", &b));
+        b.interest_type = InterestType::Floating;
+        assert!(!deliverable("T1709", &b));
+        b.interest_type = InterestType::Fixed;
+        b.cp_type = CouponType::ZeroCoupon;
+        assert!(!deliverable("T1709", &b));
     }
 
     #[test]

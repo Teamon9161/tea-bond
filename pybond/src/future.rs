@@ -1,6 +1,6 @@
 use std::{ops::Deref, sync::Arc};
 
-use crate::utils::extract_date;
+use crate::utils::{extract_date, get_bond};
 use chrono::NaiveDate;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -75,29 +75,26 @@ impl PyFuture {
         Ok(format!("{:?}", self.0))
     }
 
-    /// 判断是否是可交割券
+    /// 判断债券是否为可交割券: 固定利率附息、期限条件(按合约套用当时规则)、交割窗口内不付息
     ///
+    /// bond: Bond 对象或债券代码
     /// delivery_date: 可以传入已计算过的期货配对缴款日避免重复计算
-    #[pyo3(signature = (carry_date, maturity_date, delivery_date=None))]
+    #[pyo3(signature = (bond, delivery_date=None))]
     fn is_deliverable(
         &self,
-        carry_date: &Bound<'_, PyAny>,
-        maturity_date: &Bound<'_, PyAny>,
+        bond: &Bound<'_, PyAny>,
         delivery_date: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        let carry_date = extract_date(carry_date)?;
-        let maturity_date = extract_date(maturity_date)?;
+        let bond = get_bond(bond)?;
         let delivery_date = delivery_date.map(extract_date).transpose()?;
         self.0
-            .is_deliverable(carry_date, maturity_date, delivery_date)
+            .is_deliverable(&bond, delivery_date)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// 计算期货合约的最后交易日
     ///
-    /// 计算国债期货的最后交易日=合约到期月份的第二个星期五
-    /// 根据合约代码, 依据中金所的国债期货合约最后交易日的说, 返回该合约的最后交易日
-    /// 获取年月部分
+    /// 合约到期月份的第二个星期五, 遇法定假日顺延
     fn last_trading_date(&self) -> PyResult<NaiveDate> {
         self.0
             .last_trading_date()
@@ -106,10 +103,17 @@ impl PyFuture {
 
     /// 获取期货合约的配对缴款日
     ///
-    /// 交割日为3天,其中第2天为缴款日,即最后交易日的第2个交易日,最后交易日一定为周五,所以缴款日一定是一个周二
+    /// 交割日为3天,其中第2天为缴款日,即最后交易日的第2个交易日
     fn deliver_date(&self) -> PyResult<NaiveDate> {
         self.0
             .deliver_date()
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// 获取期货合约的最后交割日(最后交易日后第3个交易日)
+    fn last_delivery_date(&self) -> PyResult<NaiveDate> {
+        self.0
+            .last_delivery_date()
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 

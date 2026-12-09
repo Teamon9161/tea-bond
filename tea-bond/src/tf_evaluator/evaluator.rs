@@ -83,13 +83,9 @@ impl TfEvaluator {
     }
 
     #[inline]
-    /// 判断债券是否是期货的可交割券
+    /// 判断债券是否是期货的可交割券, 见 [`crate::Future::is_deliverable`]
     pub fn is_deliverable(&self) -> Result<bool> {
-        self.future.is_deliverable(
-            self.bond.carry_date,
-            self.bond.maturity_date,
-            self.deliver_date,
-        )
+        self.future.is_deliverable(&self.bond, self.deliver_date)
     }
 
     #[inline]
